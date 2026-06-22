@@ -122,8 +122,10 @@ export type AcpStartupIdentityReconcileResult = {
 export type ActiveTurnState = {
   runtime: AcpRuntime;
   handle: AcpRuntimeHandle;
+  mode: AcpRuntimeSessionMode;
   abortController: AbortController;
   cancelPromise?: Promise<void>;
+  closePromise?: Promise<void>;
 };
 
 export type TurnLatencyStats = {

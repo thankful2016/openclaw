@@ -4,6 +4,7 @@ import { optionalStringEnum } from "../schema/typebox.js";
 import {
   DEFAULT_RECENT_MINUTES,
   killAllControlledSubagentRuns,
+  killControlledAcpSessionKey,
   killControlledSubagentRun,
   listControlledSubagentRuns,
   MAX_RECENT_MINUTES,
@@ -106,11 +107,26 @@ export function createSubagentsTool(opts?: { agentSessionKey?: string }): AnyAge
           isActive,
         });
         if (!resolved.entry) {
+          const acpCancelResult = await killControlledAcpSessionKey({
+            cfg,
+            controller,
+            sessionKey: target,
+          });
+          if (acpCancelResult.status !== "not_found") {
+            return jsonResult({
+              status: acpCancelResult.status,
+              action: "kill",
+              target,
+              sessionKey: acpCancelResult.sessionKey,
+              error: "error" in acpCancelResult ? acpCancelResult.error : undefined,
+              text: "text" in acpCancelResult ? acpCancelResult.text : undefined,
+            });
+          }
           return jsonResult({
             status: "error",
             action: "kill",
             target,
-            error: resolved.error ?? "Unknown subagent target.",
+            error: resolved.error ?? acpCancelResult.error ?? "Unknown subagent target.",
           });
         }
         const result = await killControlledSubagentRun({

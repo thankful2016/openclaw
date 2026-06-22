@@ -776,9 +776,11 @@ export class AcpSessionManager {
               input.signal.addEventListener("abort", onCallerAbort, { once: true });
             }
 
+            const sessionMode = meta.mode;
             activeTurn = {
               runtime,
               handle,
+              mode: sessionMode,
               abortController: internalAbortController,
             };
             this.activeTurnBySession.set(actorKey, activeTurn);
@@ -835,7 +837,6 @@ export class AcpSessionManager {
               cfg: input.cfg,
               meta,
             });
-            const sessionMode = meta.mode;
             await this.awaitTurnWithTimeout({
               sessionKey,
               turnPromise,
@@ -955,10 +956,14 @@ export class AcpSessionManager {
               meta.mode === "oneshot"
             ) {
               try {
-                await runtime.close({
-                  handle,
-                  reason: "oneshot-complete",
-                });
+                if (activeTurn?.closePromise) {
+                  await activeTurn.closePromise;
+                } else {
+                  await runtime.close({
+                    handle,
+                    reason: "oneshot-complete",
+                  });
+                }
               } catch (error) {
                 logVerbose(
                   `acp-manager: ACP oneshot close failed for ${sessionKey}: ${String(error)}`,
@@ -1187,6 +1192,23 @@ export class AcpSessionManager {
         fallbackCode: "ACP_TURN_FAILED",
         fallbackMessage: "ACP cancel failed before completion.",
       });
+      if (activeTurn.mode === "oneshot") {
+        if (!activeTurn.closePromise) {
+          activeTurn.closePromise = activeTurn.runtime.close({
+            handle: activeTurn.handle,
+            reason: params.reason || "cancel",
+          });
+        }
+        await withAcpRuntimeErrorBoundary({
+          run: async () => await activeTurn.closePromise!,
+          fallbackCode: "ACP_TURN_FAILED",
+          fallbackMessage: "ACP close failed after cancel.",
+        });
+        this.clearCachedRuntimeStateIfHandleMatches({
+          sessionKey,
+          handle: activeTurn.handle,
+        });
+      }
       return;
     }
 

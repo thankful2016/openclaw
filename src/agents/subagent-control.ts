@@ -13,7 +13,11 @@ import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { callGateway } from "../gateway/call.js";
 import { logVerbose } from "../globals.js";
 import { formatErrorMessage } from "../infra/errors.js";
-import { isSubagentSessionKey, parseAgentSessionKey } from "../routing/session-key.js";
+import {
+  isAcpSessionKey,
+  isSubagentSessionKey,
+  parseAgentSessionKey,
+} from "../routing/session-key.js";
 import { INTERNAL_MESSAGE_CHANNEL } from "../utils/message-channel.js";
 import { AGENT_LANE_SUBAGENT } from "./lanes.js";
 import {
@@ -60,15 +64,25 @@ type GatewayCaller = typeof callGateway;
 type UpdateSessionStore = typeof updateSessionStore;
 type AbortEmbeddedPiRun = (sessionId: string) => boolean;
 type ClearSessionQueues = (keys: Array<string | undefined>) => ClearSessionQueueResult;
+type CancelAcpSession = (params: {
+  cfg: OpenClawConfig;
+  sessionKey: string;
+  reason?: string;
+}) => Promise<void>;
 
 const defaultSubagentControlDeps = {
   callGateway,
   updateSessionStore,
+  cancelAcpSession: async (params: Parameters<CancelAcpSession>[0]) => {
+    const { getAcpSessionManager } = await import("../acp/control-plane/manager.js");
+    await getAcpSessionManager().cancelSession(params);
+  },
 };
 
 let subagentControlDeps: {
   callGateway: GatewayCaller;
   updateSessionStore: UpdateSessionStore;
+  cancelAcpSession: CancelAcpSession;
   abortEmbeddedPiRun?: AbortEmbeddedPiRun;
   clearSessionQueues?: ClearSessionQueues;
 } = defaultSubagentControlDeps;
@@ -406,6 +420,77 @@ export async function killControlledSubagentRun(params: {
   };
 }
 
+export async function killControlledAcpSessionKey(params: {
+  cfg: OpenClawConfig;
+  controller: ResolvedSubagentController;
+  sessionKey: string;
+  reason?: string;
+}) {
+  const targetSessionKey = params.sessionKey.trim();
+  if (!targetSessionKey || !isAcpSessionKey(targetSessionKey)) {
+    return {
+      status: "not_found" as const,
+      sessionKey: targetSessionKey,
+      error: "Target is not an ACP session key.",
+    };
+  }
+  if (params.controller.controlScope !== "children") {
+    return {
+      status: "forbidden" as const,
+      sessionKey: targetSessionKey,
+      error: "Leaf subagents cannot control other sessions.",
+    };
+  }
+
+  const cache = new Map<string, Record<string, SessionEntry>>();
+  const resolved = resolveSessionEntryForKey({
+    cfg: params.cfg,
+    key: targetSessionKey,
+    cache,
+  });
+  if (!resolved.entry) {
+    return {
+      status: "not_found" as const,
+      sessionKey: targetSessionKey,
+      error: `Unknown ACP session: ${targetSessionKey}`,
+    };
+  }
+  const spawnedBy = resolved.entry.spawnedBy?.trim();
+  if (spawnedBy && spawnedBy !== params.controller.controllerSessionKey) {
+    return {
+      status: "forbidden" as const,
+      sessionKey: targetSessionKey,
+      error: "Subagents can only control ACP sessions spawned from their own session.",
+    };
+  }
+
+  await subagentControlDeps.cancelAcpSession({
+    cfg: params.cfg,
+    sessionKey: targetSessionKey,
+    reason: params.reason ?? "subagents-kill",
+  });
+  try {
+    await subagentControlDeps.updateSessionStore(resolved.storePath, (store) => {
+      const current = store[targetSessionKey];
+      if (!current) {
+        return;
+      }
+      current.abortedLastRun = true;
+      current.updatedAt = Date.now();
+      store[targetSessionKey] = current;
+    });
+  } catch (error) {
+    logVerbose(
+      `subagents control kill: failed to persist ACP abortedLastRun for ${targetSessionKey}: ${formatErrorMessage(error)}`,
+    );
+  }
+
+  return {
+    status: "ok" as const,
+    sessionKey: targetSessionKey,
+    text: `canceled ${targetSessionKey}.`,
+  };
+}
 export async function killSubagentRunAdmin(params: { cfg: OpenClawConfig; sessionKey: string }) {
   const targetSessionKey = params.sessionKey.trim();
   if (!targetSessionKey) {
@@ -748,6 +833,7 @@ export const __testing = {
     overrides?: Partial<{
       callGateway: GatewayCaller;
       updateSessionStore: UpdateSessionStore;
+      cancelAcpSession: CancelAcpSession;
       abortEmbeddedPiRun: AbortEmbeddedPiRun;
       clearSessionQueues: ClearSessionQueues;
     }>,

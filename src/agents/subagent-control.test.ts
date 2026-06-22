@@ -8,6 +8,7 @@ import type { CallGatewayOptions } from "../gateway/call.js";
 import {
   __testing,
   killAllControlledSubagentRuns,
+  killControlledAcpSessionKey,
   killControlledSubagentRun,
   killSubagentRunAdmin,
   sendControlledSubagentMessage,
@@ -653,6 +654,86 @@ describe("killSubagentRunAdmin", () => {
       sessionKey: childSessionKey,
     });
     expect(getSubagentRunByChildSessionKey(childSessionKey)?.endedAt).toBeTypeOf("number");
+  });
+});
+
+describe("killControlledAcpSessionKey", () => {
+  afterEach(() => {
+    resetSubagentRegistryForTests({ persist: false });
+    __testing.setDepsForTest();
+  });
+
+  it("cancels a requester-owned ACP session key not present in the subagent registry", async () => {
+    const childSessionKey = "agent:codex:acp:streamed-child";
+    const storePath = writeSessionStoreFixture("acp-owned", {
+      [childSessionKey]: {
+        sessionId: "streamed-child-session-id",
+        spawnedBy: "agent:main:main",
+        updatedAt: Date.now(),
+        acp: { state: "running" },
+      },
+    });
+    const cancelAcpSession = vi.fn(async () => {});
+    setSubagentControlDepsForTest({ cancelAcpSession });
+
+    const result = await killControlledAcpSessionKey({
+      cfg: cfgWithSessionStore(storePath),
+      controller: {
+        controllerSessionKey: "agent:main:main",
+        callerSessionKey: "agent:main:main",
+        callerIsSubagent: false,
+        controlScope: "children",
+      },
+      sessionKey: childSessionKey,
+    });
+
+    expect(result).toEqual({
+      status: "ok",
+      sessionKey: childSessionKey,
+      text: `canceled ${childSessionKey}.`,
+    });
+    expect(cancelAcpSession).toHaveBeenCalledWith({
+      cfg: cfgWithSessionStore(storePath),
+      sessionKey: childSessionKey,
+      reason: "subagents-kill",
+    });
+    const persisted = JSON.parse(fs.readFileSync(storePath, "utf-8")) as Record<
+      string,
+      { abortedLastRun?: boolean }
+    >;
+    expect(persisted[childSessionKey]?.abortedLastRun).toBe(true);
+  });
+
+  it("forbids canceling an ACP session spawned by another controller", async () => {
+    const childSessionKey = "agent:codex:acp:other-owner";
+    const storePath = writeSessionStoreFixture("acp-other-owner", {
+      [childSessionKey]: {
+        sessionId: "other-owner-session-id",
+        spawnedBy: "agent:main:telegram:direct:other",
+        updatedAt: Date.now(),
+        acp: { state: "running" },
+      },
+    });
+    const cancelAcpSession = vi.fn(async () => {});
+    setSubagentControlDepsForTest({ cancelAcpSession });
+
+    const result = await killControlledAcpSessionKey({
+      cfg: cfgWithSessionStore(storePath),
+      controller: {
+        controllerSessionKey: "agent:main:main",
+        callerSessionKey: "agent:main:main",
+        callerIsSubagent: false,
+        controlScope: "children",
+      },
+      sessionKey: childSessionKey,
+    });
+
+    expect(result).toEqual({
+      status: "forbidden",
+      sessionKey: childSessionKey,
+      error: "Subagents can only control ACP sessions spawned from their own session.",
+    });
+    expect(cancelAcpSession).not.toHaveBeenCalled();
   });
 });
 
