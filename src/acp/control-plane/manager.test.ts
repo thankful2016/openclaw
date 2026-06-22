@@ -1148,6 +1148,44 @@ describe("AcpSessionManager", () => {
     );
   });
 
+  it("passes persisted timeout runtime options into backend runTurn", async () => {
+    const runtimeState = createRuntime();
+    hoisted.requireAcpRuntimeBackendMock.mockReturnValue({
+      id: "acpx",
+      runtime: runtimeState.runtime,
+    });
+    const sessionKey = "agent:codex:acp:binding:demo-binding:default:timeout-restart";
+    hoisted.readAcpSessionEntryMock.mockImplementation((paramsUnknown: unknown) => {
+      const key = (paramsUnknown as { sessionKey?: string }).sessionKey ?? sessionKey;
+      return {
+        sessionKey: key,
+        storeSessionKey: key,
+        acp: {
+          ...readySessionMeta(),
+          runtimeOptions: {
+            timeoutSeconds: 300,
+          },
+        },
+      };
+    });
+
+    const manager = new AcpSessionManager();
+    await manager.runTurn({
+      cfg: baseCfg,
+      sessionKey,
+      text: "after restart",
+      mode: "prompt",
+      requestId: "r-binding-restart-timeout",
+    });
+
+    expect(runtimeState.runTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        requestId: "r-binding-restart-timeout",
+        timeoutMs: 300_000,
+      }),
+    );
+  });
+
   it("does not resume persisted ACP identity for oneshot sessions after restart", async () => {
     const runtimeState = createRuntime();
     hoisted.requireAcpRuntimeBackendMock.mockReturnValue({
@@ -2793,10 +2831,15 @@ describe("AcpSessionManager", () => {
         value: "strict",
       }),
     );
-    expect(runtimeState.setConfigOption).toHaveBeenCalledWith(
+    expect(runtimeState.setConfigOption).not.toHaveBeenCalledWith(
       expect.objectContaining({
         key: "timeout",
-        value: "120",
+      }),
+    );
+    expect(runtimeState.runTurn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        requestId: "run-1",
+        timeoutMs: 120_000,
       }),
     );
   });

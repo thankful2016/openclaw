@@ -100,6 +100,8 @@ export type SpawnAcpParams = {
   model?: string;
   thinking?: string;
   cwd?: string;
+  /** Per-turn ACP runtime timeout in seconds. Mirrors sessions_spawn runTimeoutSeconds. */
+  runTimeoutSeconds?: number;
   mode?: SpawnAcpMode;
   thread?: boolean;
   sandbox?: SpawnAcpSandboxMode;
@@ -209,6 +211,14 @@ type AcpSpawnInitializedRuntime = {
   sessionStore: Record<string, SessionEntry>;
   storePath: string;
 };
+
+function normalizePositiveIntegerSeconds(value: number | undefined): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return undefined;
+  }
+  const normalized = Math.floor(value);
+  return normalized > 0 ? normalized : undefined;
+}
 
 type AcpSpawnRequesterState = {
   parentSessionKey?: string;
@@ -829,6 +839,7 @@ async function initializeAcpSpawnRuntime(params: {
   model?: string;
   thinking?: string;
   cwd?: string;
+  runTimeoutSeconds?: number;
 }): Promise<AcpSpawnInitializedRuntime> {
   const storePath = resolveStorePath(params.cfg.session?.store, { agentId: params.targetAgentId });
   const sessionStore = loadSessionStore(storePath);
@@ -846,6 +857,7 @@ async function initializeAcpSpawnRuntime(params: {
     });
   }
 
+  const timeoutSeconds = normalizePositiveIntegerSeconds(params.runTimeoutSeconds);
   const initialized = await getAcpSessionManager().initializeSession({
     cfg: params.cfg,
     sessionKey: params.sessionKey,
@@ -853,10 +865,11 @@ async function initializeAcpSpawnRuntime(params: {
     mode: params.runtimeMode,
     resumeSessionId: params.resumeSessionId,
     runtimeOptions:
-      params.model || params.thinking
+      params.model || params.thinking || timeoutSeconds
         ? {
             ...(params.model ? { model: params.model } : {}),
             ...(params.thinking ? { thinking: params.thinking } : {}),
+            ...(timeoutSeconds ? { timeoutSeconds } : {}),
           }
         : undefined,
     cwd: params.cwd,
@@ -1201,6 +1214,7 @@ export async function spawnAcpDirect(
       model: params.model,
       thinking: params.thinking,
       cwd: runtimeCwd,
+      runTimeoutSeconds: params.runTimeoutSeconds,
     });
     initializedRuntime = initializedSession.runtimeCloseHandle;
 

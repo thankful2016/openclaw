@@ -327,9 +327,10 @@ export function buildRuntimeConfigOptionPairs(
   if (normalized.permissionProfile) {
     pairs.set("approval_policy", normalized.permissionProfile);
   }
-  if (typeof normalized.timeoutSeconds === "number") {
-    pairs.set("timeout", String(normalized.timeoutSeconds));
-  }
+  // timeoutSeconds is an OpenClaw runtime guard passed to ACP backends as
+  // AcpRuntimeTurnInput.timeoutMs. Do not also send it as a generic
+  // session/set_config_option "timeout" value: ACP adapters are not required to
+  // support that option and Codex ACP rejects it before the turn can start.
   for (const [key, value] of Object.entries(normalized.backendExtras ?? {})) {
     if (!pairs.has(key)) {
       pairs.set(key, value);

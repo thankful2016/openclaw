@@ -261,6 +261,7 @@ export function createSessionsSpawnTool(
             model: modelOverride,
             thinking: thinkingOverrideRaw,
             cwd,
+            runTimeoutSeconds,
             mode: mode === "run" || mode === "session" ? mode : undefined,
             thread,
             sandbox,

@@ -55,6 +55,8 @@ export type AcpRuntimeTurnInput = {
   attachments?: AcpRuntimeTurnAttachment[];
   mode: AcpRuntimePromptMode;
   requestId: string;
+  /** Optional backend prompt-turn timeout in milliseconds. */
+  timeoutMs?: number;
   signal?: AbortSignal;
 };
 

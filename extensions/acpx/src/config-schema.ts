@@ -8,7 +8,7 @@ export type AcpxPermissionMode = (typeof ACPX_PERMISSION_MODES)[number];
 export const ACPX_NON_INTERACTIVE_POLICIES = ["deny", "fail"] as const;
 export type AcpxNonInteractivePermissionPolicy = (typeof ACPX_NON_INTERACTIVE_POLICIES)[number];
 
-export const DEFAULT_ACPX_TIMEOUT_SECONDS = 120;
+export const DEFAULT_ACPX_TIMEOUT_SECONDS = 600;
 
 export type McpServerConfig = {
   command: string;

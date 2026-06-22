@@ -792,6 +792,10 @@ export class AcpSessionManager {
                 ? AbortSignal.any([input.signal, internalAbortController.signal])
                 : internalAbortController.signal;
             const eventGate = { open: true };
+            const turnTimeoutMs = this.resolveTurnTimeoutMs({
+              cfg: input.cfg,
+              meta,
+            });
             const turnPromise = (async () => {
               for await (const event of runtime.runTurn({
                 handle,
@@ -799,6 +803,7 @@ export class AcpSessionManager {
                 attachments: input.attachments,
                 mode: input.mode,
                 requestId: input.requestId,
+                timeoutMs: turnTimeoutMs,
                 signal: combinedSignal,
               })) {
                 if (!eventGate.open) {
@@ -833,10 +838,6 @@ export class AcpSessionManager {
                 throw streamError;
               }
             })();
-            const turnTimeoutMs = this.resolveTurnTimeoutMs({
-              cfg: input.cfg,
-              meta,
-            });
             await this.awaitTurnWithTimeout({
               sessionKey,
               turnPromise,
