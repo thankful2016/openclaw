@@ -1861,7 +1861,12 @@ describe("callGateway error details", () => {
     });
     controller.abort();
 
-    await expect(promise).rejects.toThrow("gateway request aborted for agent");
+    const abortError = await promise.catch((error: unknown) => error);
+    expect(abortError).toMatchObject({
+      name: "AbortError",
+      message: "gateway request aborted for agent",
+      requestStarted: true,
+    });
     expect(abortRequests).toEqual([
       {
         method: "chat.abort",

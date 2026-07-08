@@ -1,9 +1,15 @@
 // Covers startup delivery recovery, backoff, permanent failures, unknown-send
 // reconciliation, commit hooks, and retry budget deferral.
+import fs from "node:fs/promises";
+import path from "node:path";
 import { MAX_DATE_TIMESTAMP_MS } from "@openclaw/normalization-core/number-coercion";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { openOpenClawStateDatabase } from "../../state/openclaw-state-db.js";
 import { attachOutboundDeliveryCommitHook } from "./delivery-commit-hooks.js";
+import {
+  deleteDeliveryQueueMediaBuffer,
+  saveDeliveryQueueMediaBuffer,
+} from "./delivery-queue-media.js";
 import {
   enqueueDelivery,
   loadPendingDeliveries,
@@ -99,6 +105,54 @@ describe("delivery-queue recovery", () => {
     });
 
     expect(await loadPendingDeliveries(tmpDir())).toHaveLength(0);
+  });
+
+  it("removes crash-orphaned queue media before recovery", async () => {
+    const orphanPath = path.join(tmpDir(), "delivery-queue-media", "orphan.png");
+    await fs.mkdir(path.dirname(orphanPath), { recursive: true });
+    await fs.writeFile(orphanPath, "orphaned image bytes");
+
+    await runRecovery({ deliver: vi.fn() });
+
+    await expect(fs.access(orphanPath)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("preserves media protected by an in-process pre-enqueue lease", async () => {
+    const previousStateDir = process.env.OPENCLAW_STATE_DIR;
+    process.env.OPENCLAW_STATE_DIR = tmpDir();
+    try {
+      const saved = await saveDeliveryQueueMediaBuffer(Buffer.from("in-flight image bytes"));
+
+      await runRecovery({ deliver: vi.fn() });
+
+      await expect(fs.readFile(saved.path, "utf8")).resolves.toBe("in-flight image bytes");
+      await deleteDeliveryQueueMediaBuffer(saved.id);
+    } finally {
+      if (previousStateDir === undefined) {
+        delete process.env.OPENCLAW_STATE_DIR;
+      } else {
+        process.env.OPENCLAW_STATE_DIR = previousStateDir;
+      }
+    }
+  });
+
+  it("preserves queue media referenced only by a pending payload path", async () => {
+    const mediaId = "pending.png";
+    const mediaPath = path.join(tmpDir(), "delivery-queue-media", mediaId);
+    await fs.mkdir(path.dirname(mediaPath), { recursive: true });
+    await fs.writeFile(mediaPath, "pending image bytes");
+    await enqueueDelivery(
+      {
+        channel: "demo-channel-a",
+        to: "+1",
+        payloads: [{ text: "image", mediaUrl: mediaPath }],
+      },
+      tmpDir(),
+    );
+
+    await runRecovery({ deliver: vi.fn().mockRejectedValue(new Error("still offline")) });
+
+    await expect(fs.readFile(mediaPath, "utf8")).resolves.toBe("pending image bytes");
   });
 
   it("moves entries that exceeded max retries to failed/", async () => {

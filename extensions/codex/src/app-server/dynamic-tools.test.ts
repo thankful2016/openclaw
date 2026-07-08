@@ -58,6 +58,40 @@ function textToolResult(text: string, details: unknown = {}): AgentToolResult<un
   };
 }
 
+function withTrustedMessageMediaReceipts(
+  result: AgentToolResult<unknown>,
+  receipts: Array<{ mediaUrls: string[]; sha256: string }>,
+): AgentToolResult<unknown> {
+  const symbol = Symbol.for("openclaw.message-tool.media-receipt-registry.v1");
+  const existing = Reflect.get(globalThis, symbol);
+  const registry =
+    existing instanceof WeakMap
+      ? (existing as WeakMap<object, Array<{ mediaUrls: string[]; sha256: string }>>)
+      : new WeakMap<object, Array<{ mediaUrls: string[]; sha256: string }>>();
+  if (!(existing instanceof WeakMap)) {
+    Reflect.set(globalThis, symbol, registry);
+  }
+  registry.set(result, receipts);
+  return result;
+}
+
+function withQueuedMessageMediaReceipts<T extends object>(
+  value: T,
+  receipts: Array<{ mediaUrls: string[]; sha256: string }>,
+): T {
+  const symbol = Symbol.for("openclaw.message-tool.queued-media-receipt-registry.v1");
+  const existing = Reflect.get(globalThis, symbol);
+  const registry =
+    existing instanceof WeakMap
+      ? (existing as WeakMap<object, Array<{ mediaUrls: string[]; sha256: string }>>)
+      : new WeakMap<object, Array<{ mediaUrls: string[]; sha256: string }>>();
+  if (!(existing instanceof WeakMap)) {
+    Reflect.set(globalThis, symbol, registry);
+  }
+  registry.set(value, receipts);
+  return value;
+}
+
 function createBridgeWithToolResult(
   toolName: string,
   toolResult: AgentToolResult<unknown>,
@@ -841,7 +875,9 @@ describe("createCodexDynamicToolBridge", () => {
     initializeGlobalHookRunner(
       createMockPluginRegistry([{ hookName: "before_tool_call", handler: beforeToolCall }]),
     );
-    const execute = vi.fn(async () => textToolResult("Sent."));
+    const execute = vi.fn(async () =>
+      textToolResult("Sent.", { deliveryStatus: "sent", messageId: "message-1" }),
+    );
     const bridge = createCodexDynamicToolBridge({
       tools: [createTool({ name: "message", execute })],
       signal: new AbortController().signal,
@@ -1032,7 +1068,7 @@ describe("createCodexDynamicToolBridge", () => {
     ]);
   });
 
-  it("records message tool media attachment aliases as delivery evidence", async () => {
+  it("does not publish ambiguous multi-attachment aliases as delivery evidence", async () => {
     const toolResult = {
       content: [{ type: "text", text: "Sent." }],
       details: { messageId: "message-1" },
@@ -1050,15 +1086,13 @@ describe("createCodexDynamicToolBridge", () => {
       action: "send",
       text: "song attached",
       media: "/tmp/generated-song.mp3",
+      media_urls: ["/tmp/generated-waveform.png"],
       attachments: [{ filePath: "/tmp/generated-cover.png" }],
     });
 
     expect(result).toEqual(expectInputText("Sent."));
     expect(bridge.telemetry.didSendViaMessagingTool).toBe(true);
-    expect(bridge.telemetry.messagingToolSentMediaUrls).toEqual([
-      "/tmp/generated-song.mp3",
-      "/tmp/generated-cover.png",
-    ]);
+    expect(bridge.telemetry.messagingToolSentMediaUrls).toEqual([]);
     expect(bridge.telemetry.messagingToolSentTargets).toEqual([
       {
         tool: "message",
@@ -1066,8 +1100,650 @@ describe("createCodexDynamicToolBridge", () => {
         to: undefined,
         threadId: undefined,
         text: "song attached",
-        mediaUrls: ["/tmp/generated-song.mp3", "/tmp/generated-cover.png"],
       },
+    ]);
+  });
+
+  it("treats media returned by a successful message send as already delivered", async () => {
+    const sentMediaUrl = "/tmp/openclaw-media/outbound/generated-image.png";
+    const sha256 = "2c8648d103e3dd7ad87660da0f126a1443b6d21ac1bd3ec000c5e24e2373a90c";
+    const sendResult = {
+      channel: "slack",
+      deliveryStatus: "sent",
+      mediaUrl: sentMediaUrl,
+      mediaUrls: [sentMediaUrl],
+      messageId: "F123",
+    };
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () =>
+        withTrustedMessageMediaReceipts(
+          Object.freeze(textToolResult(JSON.stringify(sendResult), sendResult)),
+          [{ mediaUrls: [sentMediaUrl], sha256 }],
+        ),
+      ),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      text: "image attached",
+      buffer: "aW1hZ2UtYnl0ZXM=",
+      contentType: "image/png",
+      filename: "generated-image.png",
+    });
+
+    expect(bridge.telemetry.toolMediaUrls).toEqual([]);
+    expect(bridge.telemetry.messagingToolSentMediaUrls).toEqual([sentMediaUrl]);
+    expect(bridge.telemetry.messagingToolSentMediaSha256).toEqual([sha256]);
+    expect(bridge.telemetry.messagingToolSentTargets).toEqual([
+      expect.objectContaining({
+        text: "image attached",
+        mediaUrls: [sentMediaUrl],
+      }),
+    ]);
+  });
+
+  it("recognizes provider-specific ok receipts as full media delivery", async () => {
+    const sentMediaUrl = "/tmp/openclaw-media/provider-image.png";
+    const sendResult = {
+      ok: true,
+      to: "spaces/example",
+      messageName: "spaces/example/messages/123",
+    };
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () => textToolResult(JSON.stringify(sendResult), sendResult)),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      media: sentMediaUrl,
+    });
+
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toEqual([
+      { mediaUrls: [sentMediaUrl] },
+    ]);
+  });
+
+  it("recognizes provider message IDs as full single-media delivery", async () => {
+    const sentMediaUrl = "/tmp/openclaw-media/provider-image.png";
+    const sendResult = {
+      ok: true,
+      messageId: "provider-message-123",
+    };
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () => textToolResult(JSON.stringify(sendResult), sendResult)),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      media: sentMediaUrl,
+    });
+
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toEqual([
+      { mediaUrls: [sentMediaUrl] },
+    ]);
+  });
+
+  it("recognizes provider message IDs encoded in text content blocks", async () => {
+    const sentMediaUrl = "/tmp/openclaw-media/provider-image.png";
+    const sha256 = "2c8648d103e3dd7ad87660da0f126a1443b6d21ac1bd3ec000c5e24e2373a90c";
+    const toolResult = withTrustedMessageMediaReceipts(
+      {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({ ok: true, messageId: "provider-message-123" }),
+          },
+        ],
+        details: { toolSend: true },
+      },
+      [{ mediaUrls: [sentMediaUrl], sha256 }],
+    );
+    const bridge = createBridgeWithToolResult("message", toolResult);
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      media: sentMediaUrl,
+    });
+
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toEqual([
+      { mediaUrls: [sentMediaUrl], sha256 },
+    ]);
+  });
+
+  it("rejects explicit provider failure even when a message ID is present", async () => {
+    const sentMediaUrl = "/tmp/openclaw-media/failed-provider-image.png";
+    const sha256 = "2c8648d103e3dd7ad87660da0f126a1443b6d21ac1bd3ec000c5e24e2373a90c";
+    const toolResult = withTrustedMessageMediaReceipts(
+      {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify({ ok: false, messageId: "attempt-123" }),
+          },
+        ],
+        details: { toolSend: true },
+      },
+      [{ mediaUrls: [sentMediaUrl], sha256 }],
+    );
+    const bridge = createBridgeWithToolResult("message", toolResult);
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      media: sentMediaUrl,
+    });
+
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toEqual([]);
+  });
+
+  it("records queue-owned media when a durable send fails after enqueue", async () => {
+    const mediaUrl = "/tmp/openclaw-media/queued-provider-image.png";
+    const sha256 = "2c8648d103e3dd7ad87660da0f126a1443b6d21ac1bd3ec000c5e24e2373a90c";
+    const error = withQueuedMessageMediaReceipts(new Error("platform send failed"), [
+      { mediaUrls: [mediaUrl], sha256 },
+    ]);
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () => {
+        throw error;
+      }),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    const response = await handleMessageToolCall(bridge, {
+      action: "send",
+      media: mediaUrl,
+    });
+
+    expect(response.success).toBe(false);
+    expect(bridge.telemetry.messagingToolQueuedMediaReceipts).toEqual([
+      { mediaUrls: [mediaUrl], sha256 },
+    ]);
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toEqual([]);
+  });
+
+  it("records queue-owned media from a non-throwing best-effort failure", async () => {
+    const mediaUrl = "/tmp/openclaw-media/queued-best-effort-image.png";
+    const sha256 = "2c8648d103e3dd7ad87660da0f126a1443b6d21ac1bd3ec000c5e24e2373a90c";
+    const toolResult = withQueuedMessageMediaReceipts(
+      textToolResult("Delivery failed.", { deliveryStatus: "failed" }),
+      [{ mediaUrls: [mediaUrl], sha256 }],
+    );
+    const bridge = createBridgeWithToolResult("message", toolResult);
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      media: mediaUrl,
+      bestEffort: true,
+    });
+
+    expect(bridge.telemetry.messagingToolQueuedMediaReceipts).toEqual([
+      { mediaUrls: [mediaUrl], sha256 },
+    ]);
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toEqual([]);
+  });
+
+  it("does not treat a bare provider ok as single-media delivery", async () => {
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () => textToolResult('{"ok":true}', { ok: true })),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      media: "/tmp/openclaw-media/unacknowledged.png",
+    });
+
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toEqual([]);
+  });
+
+  it("accepts strong provider receipts for buffer-only media identities", async () => {
+    const sha256 = "2c8648d103e3dd7ad87660da0f126a1443b6d21ac1bd3ec000c5e24e2373a90c";
+    const sendResult = {
+      ok: true,
+      messageId: "provider-message-123",
+    };
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () =>
+        withTrustedMessageMediaReceipts(textToolResult(JSON.stringify(sendResult), sendResult), [
+          { mediaUrls: ["buffer://message-send/generated.png"], sha256 },
+        ]),
+      ),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      buffer: "aW1hZ2UtYnl0ZXM=",
+      filename: "generated.png",
+      contentType: "image/png",
+    });
+
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toEqual([
+      { mediaUrls: ["buffer://message-send/generated.png"], sha256 },
+    ]);
+  });
+
+  it("accepts strong provider receipts for multiple media identities", async () => {
+    const firstMedia = "./first.png";
+    const secondMedia = "./second.png";
+    const firstSha = "2c8648d103e3dd7ad87660da0f126a1443b6d21ac1bd3ec000c5e24e2373a90c";
+    const secondSha = "3d8648d103e3dd7ad87660da0f126a1443b6d21ac1bd3ec000c5e24e2373a90d";
+    const sendResult = {
+      ok: true,
+      messageId: "provider-message-123",
+      mediaUrls: [firstMedia, secondMedia],
+    };
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () =>
+        withTrustedMessageMediaReceipts(textToolResult(JSON.stringify(sendResult), sendResult), [
+          { mediaUrls: [firstMedia], sha256: firstSha },
+          { mediaUrls: [secondMedia], sha256: secondSha },
+        ]),
+      ),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      mediaUrls: [firstMedia, secondMedia],
+    });
+
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toEqual([
+      { mediaUrls: [firstMedia], sha256: firstSha },
+      { mediaUrls: [secondMedia], sha256: secondSha },
+    ]);
+  });
+
+  it("does not infer multi-media delivery from an opaque provider receipt", async () => {
+    const firstMedia = "./first.png";
+    const secondMedia = "./second.png";
+    const firstSha = "2c8648d103e3dd7ad87660da0f126a1443b6d21ac1bd3ec000c5e24e2373a90c";
+    const secondSha = "3d8648d103e3dd7ad87660da0f126a1443b6d21ac1bd3ec000c5e24e2373a90d";
+    const sendResult = { ok: true, messageId: "provider-message-123" };
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () =>
+        withTrustedMessageMediaReceipts(textToolResult(JSON.stringify(sendResult), sendResult), [
+          { mediaUrls: [firstMedia], sha256: firstSha },
+          { mediaUrls: [secondMedia], sha256: secondSha },
+        ]),
+      ),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      mediaUrls: [firstMedia, secondMedia],
+    });
+
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toEqual([]);
+    expect(bridge.telemetry.messagingToolSentMediaUrls).toEqual([]);
+    expect(bridge.telemetry.messagingToolSentTargets[0]).not.toHaveProperty("mediaUrls");
+  });
+
+  it("rejects media identities paired only with a bare provider ok", async () => {
+    const sendResult = {
+      ok: true,
+      mediaIdentities: [
+        {
+          source: "buffer://message-send/generated.png",
+          sha256: "2c8648d103e3dd7ad87660da0f126a1443b6d21ac1bd3ec000c5e24e2373a90c",
+        },
+      ],
+    };
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () => textToolResult(JSON.stringify(sendResult), sendResult)),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      buffer: "aW1hZ2UtYnl0ZXM=",
+      filename: "generated.png",
+      contentType: "image/png",
+    });
+
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toEqual([]);
+  });
+
+  it.each([
+    ["an explicit unsent marker", { ok: true, sent: false }],
+    ["a no-op status", { ok: true, status: "noop" }],
+    ["an unchanged marker", { ok: true, changed: false }],
+  ])("does not treat %s as media delivery", async (_label, outcome) => {
+    const sentMediaUrl = "/tmp/openclaw-media/unacknowledged.png";
+    const sendResult = { ...outcome, mediaUrl: sentMediaUrl };
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () => textToolResult(JSON.stringify(sendResult), sendResult)),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      media: sentMediaUrl,
+    });
+
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toEqual([]);
+  });
+
+  it("does not claim every requested attachment from a provider-level receipt", async () => {
+    const primaryMedia = "/tmp/openclaw-media/primary.png";
+    const ignoredMedia = "/tmp/openclaw-media/ignored.png";
+    const sendResult = {
+      ok: true,
+      to: "spaces/example",
+      messageName: "spaces/example/messages/123",
+    };
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () => textToolResult(JSON.stringify(sendResult), sendResult)),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      media: primaryMedia,
+      mediaUrls: [ignoredMedia],
+    });
+
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toEqual([]);
+  });
+
+  it("does not treat dry-run message media as delivered", async () => {
+    const sendResult = {
+      channel: "slack",
+      dryRun: true,
+      mediaUrl: "buffer://message-send/generated-image.png",
+      mediaUrls: ["buffer://message-send/generated-image.png"],
+    };
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () => textToolResult(JSON.stringify(sendResult), sendResult)),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      media: "/tmp/openclaw-media/generated-image.png",
+      dryRun: true,
+    });
+
+    expect(bridge.telemetry.messagingToolSentMediaUrls).toEqual([]);
+    expect(bridge.telemetry.toolMediaUrls).toEqual([]);
+  });
+
+  it("does not treat requested buffer media as delivered after a partial send", async () => {
+    const sendResult = {
+      channel: "slack",
+      deliveryStatus: "partial_failed",
+      sentBeforeError: true,
+      mediaUrl: "buffer://message-send/generated-image.png",
+    };
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () => textToolResult(JSON.stringify(sendResult), sendResult)),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      buffer: "aW1hZ2UtYnl0ZXM=",
+      contentType: "image/png",
+      filename: "generated-image.png",
+      bestEffort: true,
+    });
+
+    expect(bridge.telemetry.didSendViaMessagingTool).toBe(true);
+    expect(bridge.telemetry.messagingToolSentMediaUrls).toEqual([]);
+    expect(bridge.telemetry.messagingToolSentMediaSha256).toEqual([]);
+  });
+
+  it("does not hash a buffer discarded in favor of explicit media", async () => {
+    const explicitMedia = "/tmp/openclaw-media/explicit-image.png";
+    const sendResult = {
+      channel: "slack",
+      deliveryStatus: "sent",
+      mediaUrl: explicitMedia,
+      messageId: "F123",
+    };
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () => textToolResult(JSON.stringify(sendResult), sendResult)),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      media: explicitMedia,
+      buffer: "aW1hZ2UtYnl0ZXM=",
+    });
+
+    expect(bridge.telemetry.messagingToolSentMediaUrls).toEqual([explicitMedia]);
+    expect(bridge.telemetry.messagingToolSentMediaSha256).toEqual([]);
+  });
+
+  it("records content identity for a fully delivered copied media path", async () => {
+    const copiedMedia = "/tmp/copied-generated-image.png";
+    const sha256 = "2c8648d103e3dd7ad87660da0f126a1443b6d21ac1bd3ec000c5e24e2373a90c";
+    const sendResult = {
+      channel: "slack",
+      deliveryStatus: "sent",
+      mediaUrl: copiedMedia,
+      messageId: "F123",
+    };
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () =>
+        withTrustedMessageMediaReceipts(textToolResult(JSON.stringify(sendResult), sendResult), [
+          { mediaUrls: [copiedMedia], sha256 },
+        ]),
+      ),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      media: copiedMedia,
+    });
+
+    expect(bridge.telemetry.messagingToolSentMediaSha256).toEqual([sha256]);
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toEqual([
+      { mediaUrls: [copiedMedia], sha256 },
+    ]);
+  });
+
+  it("keeps original and staged paths atomic as one delivery receipt", async () => {
+    const originalMedia = "./generated-image.png";
+    const stagedMedia = "/tmp/openclaw-media/outbound/generated-image.png";
+    const sha256 = "2c8648d103e3dd7ad87660da0f126a1443b6d21ac1bd3ec000c5e24e2373a90c";
+    const sendResult = {
+      channel: "slack",
+      deliveryStatus: "sent",
+      mediaUrl: stagedMedia,
+      messageId: "F123",
+    };
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () =>
+        withTrustedMessageMediaReceipts(textToolResult(JSON.stringify(sendResult), sendResult), [
+          { mediaUrls: [originalMedia, stagedMedia], sha256 },
+        ]),
+      ),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      media: originalMedia,
+    });
+
+    expect(bridge.telemetry.messagingToolSentMediaSha256).toEqual([sha256]);
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toEqual([
+      { mediaUrls: [originalMedia, stagedMedia], sha256 },
+    ]);
+  });
+
+  it("preserves a buffer digest across one-to-one provider path rewriting", async () => {
+    const originalMedia = "buffer://message-send/attachment";
+    const hydratedMedia = "/tmp/openclaw-media/outbound/generated-image.png";
+    const sha256 = "2c8648d103e3dd7ad87660da0f126a1443b6d21ac1bd3ec000c5e24e2373a90c";
+    const sendResult = {
+      ok: true,
+      messageId: "F123",
+      mediaUrls: [hydratedMedia],
+    };
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () =>
+        withTrustedMessageMediaReceipts(textToolResult(JSON.stringify(sendResult), sendResult), [
+          { mediaUrls: [originalMedia], sha256 },
+        ]),
+      ),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      buffer: "aW1hZ2UtYnl0ZXM=",
+      filename: "generated-image.png",
+      contentType: "image/png",
+    });
+
+    expect(bridge.telemetry.messagingToolSentMediaSha256).toEqual([sha256]);
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toEqual([
+      { mediaUrls: [originalMedia, hydratedMedia], sha256 },
+    ]);
+  });
+
+  it("keeps source alignment when only one of several media inputs has an identity", async () => {
+    const remoteMedia = "https://example.test/remote.png";
+    const localMedia = "/tmp/copied-generated-image.png";
+    const sha256 = "2c8648d103e3dd7ad87660da0f126a1443b6d21ac1bd3ec000c5e24e2373a90c";
+    const sendResult = {
+      channel: "slack",
+      deliveryStatus: "sent",
+      mediaUrls: [remoteMedia, localMedia],
+      messageId: "F123",
+    };
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () =>
+        withTrustedMessageMediaReceipts(textToolResult(JSON.stringify(sendResult), sendResult), [
+          { mediaUrls: [localMedia], sha256 },
+        ]),
+      ),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      media: remoteMedia,
+      mediaUrls: [localMedia],
+    });
+
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toHaveLength(2);
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toEqual(
+      expect.arrayContaining([{ mediaUrls: [remoteMedia] }, { mediaUrls: [localMedia], sha256 }]),
+    );
+  });
+
+  it("does not positionally pair mixed staged and unstaged media", async () => {
+    const originalFirst = "./first.png";
+    const stagedFirst = "/tmp/openclaw-media/outbound/first.png";
+    const originalSecond = "./second.png";
+    const firstSha = "2c8648d103e3dd7ad87660da0f126a1443b6d21ac1bd3ec000c5e24e2373a90c";
+    const sendResult = {
+      channel: "slack",
+      deliveryStatus: "sent",
+      mediaUrls: [stagedFirst, originalSecond],
+      messageId: "F123",
+    };
+    const tool = createTool({
+      name: "message",
+      execute: vi.fn(async () =>
+        withTrustedMessageMediaReceipts(textToolResult(JSON.stringify(sendResult), sendResult), [
+          { mediaUrls: [originalFirst, stagedFirst], sha256: firstSha },
+        ]),
+      ),
+    });
+    const bridge = createCodexDynamicToolBridge({
+      tools: [tool],
+      signal: new AbortController().signal,
+    });
+
+    await handleMessageToolCall(bridge, {
+      action: "send",
+      mediaUrls: [originalFirst, originalSecond],
+    });
+
+    expect(bridge.telemetry.messagingToolSentMediaReceipts).toEqual([
+      { mediaUrls: [originalFirst, stagedFirst], sha256: firstSha },
+      { mediaUrls: [originalSecond] },
     ]);
   });
 
@@ -2130,6 +2806,7 @@ describe("createCodexDynamicToolBridge", () => {
   });
 
   it("reports confirmed sends as successful when result middleware fails", async () => {
+    const sentMediaUrl = "/tmp/openclaw-media/outbound/generated-image.png";
     const registry = createEmptyPluginRegistry();
     const handler = vi.fn((event: { result: AgentToolResult<unknown> }) => {
       const details = requireRecord(event.result.details, "message details");
@@ -2150,6 +2827,8 @@ describe("createCodexDynamicToolBridge", () => {
       "message",
       textToolResult("raw result must stay private", {
         ok: true,
+        mediaUrl: sentMediaUrl,
+        mediaUrls: [sentMediaUrl],
         result: {
           messageId: "1700000000.000100",
           channelId: "C123",
@@ -2168,6 +2847,7 @@ describe("createCodexDynamicToolBridge", () => {
       expectInputText("Message delivered, but result post-processing failed."),
     );
     expect(result.sideEffectEvidence).toBe(true);
+    expect(bridge.telemetry.messagingToolSentMediaUrls).toEqual([sentMediaUrl]);
   });
 
   it("keeps deferred internal source replies closed when result middleware fails", async () => {

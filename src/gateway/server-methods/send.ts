@@ -1,5 +1,6 @@
 // Send gateway methods route operator/tool messages and poll actions through
 // channel plugins, outbound session state, durable delivery, and transcript mirrors.
+import fs from "node:fs/promises";
 import {
   normalizeOptionalLowercaseString,
   normalizeOptionalString,
@@ -25,6 +26,12 @@ import {
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { resolveOutboundChannelPlugin } from "../../infra/outbound/channel-resolution.js";
 import { resolveMessageChannelSelection } from "../../infra/outbound/channel-selection.js";
+import {
+  AMBIGUOUS_MEDIA_RECONCILIATION_DELAY_MS,
+  deleteDeliveryQueueMediaBuffer,
+  resolveDeliveryQueueMediaIdFromPath,
+  saveDeliveryQueueMediaBuffer,
+} from "../../infra/outbound/delivery-queue-media.js";
 import {
   hydrateAttachmentParamsForAction,
   resolveAttachmentMediaPolicy,
@@ -381,8 +388,13 @@ function createGatewayInflightUnavailableFailure(params: {
   dedupeKey: string;
   channel: string;
   err: unknown;
+  retryable?: boolean;
 }): InflightResult {
-  const error = errorShape(ErrorCodes.UNAVAILABLE, String(params.err));
+  const error = errorShape(
+    ErrorCodes.UNAVAILABLE,
+    String(params.err),
+    params.retryable === true ? { retryable: true } : undefined,
+  );
   cacheGatewayDedupeFailure({
     context: params.context,
     dedupeKey: params.dedupeKey,
@@ -667,6 +679,10 @@ export const sendHandlers: GatewayRequestHandlers = {
         };
       }
 
+      const gatewayStagedMediaIds: string[] = [];
+      let durableQueueAccepted = false;
+      const managedMediaEnqueueDeadlineMs =
+        Date.now() + AMBIGUOUS_MEDIA_RECONCILIATION_DELAY_MS - 5_000;
       try {
         const resolvedTarget = resolveGatewayOutboundTarget({
           channel: outboundChannel,
@@ -716,12 +732,39 @@ export const sendHandlers: GatewayRequestHandlers = {
             mediaLocalRoots: getAgentScopedMediaLocalRoots(cfg, effectiveAgentId),
           }),
         });
-        const hydratedMediaUrl = normalizeOptionalString(sendArgs.mediaUrl);
-        const hydratedMediaUrls = Array.isArray(sendArgs.mediaUrls)
+        let hydratedMediaUrl = normalizeOptionalString(sendArgs.mediaUrl);
+        let hydratedMediaUrls = Array.isArray(sendArgs.mediaUrls)
           ? sendArgs.mediaUrls
               .map((entry) => normalizeOptionalString(entry))
               .filter((entry): entry is string => Boolean(entry))
           : undefined;
+        const clientManagedMediaIds = [hydratedMediaUrl, ...(hydratedMediaUrls ?? [])]
+          .map((source) => (source ? resolveDeliveryQueueMediaIdFromPath(source) : undefined))
+          .filter((id): id is string => Boolean(id));
+        const bufferOnlyRequest =
+          Boolean(buffer) &&
+          (!mediaUrl || mediaUrl === "buffer://message-send/attachment") &&
+          (!mediaUrls?.length ||
+            mediaUrls.every((entry) => entry === "buffer://message-send/attachment"));
+        if (bufferOnlyRequest && hydratedMediaUrl) {
+          const hydratedBuffer = await fs.readFile(hydratedMediaUrl);
+          const saved = await saveDeliveryQueueMediaBuffer(
+            hydratedBuffer,
+            normalizeOptionalString(sendArgs.contentType) ?? undefined,
+            hydratedBuffer.byteLength,
+            normalizeOptionalString(sendArgs.filename) ?? undefined,
+            hydratedMediaUrl,
+          );
+          gatewayStagedMediaIds.push(saved.id);
+          hydratedMediaUrl = saved.path;
+          hydratedMediaUrls = [saved.path];
+        }
+        const derivedCleanupMediaIds = [hydratedMediaUrl, ...(hydratedMediaUrls ?? [])]
+          .map((source) => (source ? resolveDeliveryQueueMediaIdFromPath(source) : undefined))
+          .filter((id): id is string => Boolean(id));
+        const effectiveCleanupMediaIds = [
+          ...new Set([...derivedCleanupMediaIds, ...gatewayStagedMediaIds]),
+        ];
         const outboundDeps = context.deps ? createOutboundSendDeps(context.deps) : undefined;
         const outboundPayloads = [
           {
@@ -791,6 +834,16 @@ export const sendHandlers: GatewayRequestHandlers = {
           to: deliveryTarget,
           accountId,
           payloads: outboundPayloads,
+          cleanupMediaIds:
+            effectiveCleanupMediaIds.length > 0 ? effectiveCleanupMediaIds : undefined,
+          enqueueDeadlineMs:
+            clientManagedMediaIds.length > 0 ? managedMediaEnqueueDeadlineMs : undefined,
+          onDeliveryIntent:
+            effectiveCleanupMediaIds.length > 0
+              ? () => {
+                  durableQueueAccepted = true;
+                }
+              : undefined,
           replyToId: replyToId ?? null,
           session: outboundSession,
           gifPlayback: request.gifPlayback,
@@ -813,6 +866,14 @@ export const sendHandlers: GatewayRequestHandlers = {
         if (send.status === "failed" || send.status === "partial_failed") {
           throw send.error;
         }
+        if (send.status === "suppressed") {
+          return createGatewayInflightSuccess({
+            context,
+            dedupeKey,
+            payload: { channel, deliveryStatus: "suppressed" },
+            channel,
+          });
+        }
         const results = send.status === "sent" ? send.results : [];
 
         const result = results.at(-1);
@@ -827,7 +888,19 @@ export const sendHandlers: GatewayRequestHandlers = {
           result,
         });
       } catch (err) {
-        return createGatewayInflightUnavailableFailure({ context, dedupeKey, channel, err });
+        return createGatewayInflightUnavailableFailure({
+          context,
+          dedupeKey,
+          channel,
+          err,
+          retryable: durableQueueAccepted,
+        });
+      } finally {
+        if (!durableQueueAccepted) {
+          await Promise.allSettled(
+            gatewayStagedMediaIds.map((id) => deleteDeliveryQueueMediaBuffer(id)),
+          );
+        }
       }
     })();
 

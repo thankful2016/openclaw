@@ -785,9 +785,26 @@ describe("gateway send mirroring", () => {
   });
 
   it("passes outbound session context for gateway media sends", async () => {
-    mockDeliverySuccess("m-whatsapp-media");
+    mocks.deliverOutboundPayloads.mockImplementationOnce(
+      async (params: {
+        onDeliveryIntent?: (intent: {
+          id: string;
+          channel: string;
+          to: string;
+          queuePolicy: "best_effort";
+        }) => void;
+      }) => {
+        params.onDeliveryIntent?.({
+          id: "queue-whatsapp-media",
+          channel: "whatsapp",
+          to: "+15551234567",
+          queuePolicy: "best_effort",
+        });
+        return [{ messageId: "m-whatsapp-media", channel: "whatsapp" }];
+      },
+    );
 
-    await runSend({
+    const { respond } = await runSend({
       to: "+15551234567",
       message: "caption",
       mediaUrl: "file:///tmp/workspace/photo.png",
@@ -806,10 +823,141 @@ describe("gateway send mirroring", () => {
     ]);
     expect(deliveryCall()?.session?.agentId).toBe("work");
     expect(deliveryCall()?.session?.key).toBe("agent:work:whatsapp:resolved");
+    expect(respond).toHaveBeenCalled();
+  });
+
+  it("derives durable ownership from managed media paths without new protocol fields", async () => {
+    await withTempOpenClawStateDir(async (stateDir) => {
+      const mediaPath = path.join(stateDir, "delivery-queue-media", "managed-image.png");
+      await fs.mkdir(path.dirname(mediaPath), { recursive: true });
+      await fs.writeFile(mediaPath, "managed image bytes");
+      mocks.deliverOutboundPayloads.mockImplementationOnce(
+        async (params: {
+          onDeliveryIntent?: (intent: {
+            id: string;
+            channel: string;
+            to: string;
+            queuePolicy: "best_effort";
+          }) => void;
+        }) => {
+          params.onDeliveryIntent?.({
+            id: "queue-managed-media",
+            channel: "whatsapp",
+            to: "+15551234567",
+            queuePolicy: "best_effort",
+          });
+          return [{ messageId: "m-managed-media", channel: "whatsapp" }];
+        },
+      );
+
+      const { respond } = await runSend({
+        to: "+15551234567",
+        message: "caption",
+        mediaUrl: mediaPath,
+        channel: "whatsapp",
+        idempotencyKey: "idem-managed-media",
+      });
+
+      expect(deliveryCall()?.cleanupMediaIds).toEqual(["managed-image.png"]);
+      expect(deliveryCall()?.enqueueDeadlineMs).toBeTypeOf("number");
+      expect(firstRespondCall(respond)?.[1]?.messageId).toBe("m-managed-media");
+    });
+  });
+
+  it("marks post-enqueue send failures retryable so the client retains managed media", async () => {
+    await withTempOpenClawStateDir(async (stateDir) => {
+      const mediaPath = path.join(stateDir, "delivery-queue-media", "managed-image.png");
+      await fs.mkdir(path.dirname(mediaPath), { recursive: true });
+      await fs.writeFile(mediaPath, "managed image bytes");
+      mocks.deliverOutboundPayloads.mockImplementationOnce(
+        async (params: {
+          onDeliveryIntent?: (intent: {
+            id: string;
+            channel: string;
+            to: string;
+            queuePolicy: "best_effort";
+          }) => void;
+        }) => {
+          params.onDeliveryIntent?.({
+            id: "queue-post-enqueue-failure",
+            channel: "whatsapp",
+            to: "+15551234567",
+            queuePolicy: "best_effort",
+          });
+          throw new Error("platform send failed after enqueue");
+        },
+      );
+
+      const { respond } = await runSend({
+        to: "+15551234567",
+        message: "caption",
+        mediaUrl: mediaPath,
+        channel: "whatsapp",
+        idempotencyKey: "idem-post-enqueue-failure",
+      });
+
+      expect(firstRespondCall(respond)[0]).toBe(false);
+      expect(firstRespondCall(respond)[2]).toMatchObject({
+        code: "UNAVAILABLE",
+        retryable: true,
+      });
+    });
+  });
+
+  it("returns terminal suppression without retryable queue ownership", async () => {
+    mocks.deliverOutboundPayloads.mockImplementationOnce(
+      async (params: {
+        onDeliveryIntent?: (intent: {
+          id: string;
+          channel: string;
+          to: string;
+          queuePolicy: "best_effort";
+        }) => void;
+      }) => {
+        params.onDeliveryIntent?.({
+          id: "queue-suppressed",
+          channel: "whatsapp",
+          to: "+15551234567",
+          queuePolicy: "best_effort",
+        });
+        return [];
+      },
+    );
+
+    const { respond } = await runSend({
+      to: "+15551234567",
+      message: "suppressed",
+      channel: "whatsapp",
+      idempotencyKey: "idem-suppressed",
+    });
+
+    expect(firstRespondCall(respond)[0]).toBe(true);
+    expect(firstRespondCall(respond)[1]).toMatchObject({
+      channel: "whatsapp",
+      deliveryStatus: "suppressed",
+    });
+    expect(firstRespondCall(respond)[2]).toBeUndefined();
   });
 
   it("materializes buffer-only gateway sends before outbound delivery", async () => {
-    mockDeliverySuccess("m-buffer-media");
+    mocks.deliverOutboundPayloads.mockImplementationOnce(
+      async (params: {
+        onDeliveryIntent?: (intent: {
+          id: string;
+          channel: string;
+          to: string;
+          queuePolicy: "best_effort";
+        }) => void;
+      }) => {
+        params.onDeliveryIntent?.({
+          id: "queue-buffer-media",
+          channel: "whatsapp",
+          to: "+15551234567",
+          queuePolicy: "best_effort",
+        });
+        return [{ messageId: "m-buffer-media", channel: "whatsapp" }];
+      },
+    );
 
     await withTempOpenClawStateDir(async () => {
       const { respond } = await runSend({
@@ -829,6 +977,9 @@ describe("gateway send mirroring", () => {
       expect(typeof payload?.mediaUrl).toBe("string");
       expect(payload?.mediaUrls).toEqual([payload?.mediaUrl]);
       expect(payload?.mediaUrl).not.toBe("buffer://message-send/attachment");
+      expect(payload?.mediaUrl).toContain("delivery-queue-media");
+      expect(deliveryCall()?.cleanupMediaIds).toHaveLength(1);
+      expect(deliveryCall()?.enqueueDeadlineMs).toBeUndefined();
       await expect(fs.readFile(String(payload?.mediaUrl), "utf8")).resolves.toBe(
         "gateway send bytes",
       );

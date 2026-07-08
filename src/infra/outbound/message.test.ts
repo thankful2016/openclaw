@@ -535,6 +535,7 @@ describe("sendMessage", () => {
         to: "123456",
         via: "direct",
         result: undefined,
+        deliveryStatus: "failed",
       },
       "best-effort send message result",
     );
@@ -543,5 +544,39 @@ describe("sendMessage", () => {
       bestEffort: true,
       queuePolicy: "best_effort",
     });
+  });
+
+  it("preserves partial status for best-effort direct sends", async () => {
+    mocks.deliverOutboundPayloads.mockImplementationOnce(async (params: unknown) => {
+      (
+        params as {
+          onPayloadDeliveryOutcome?: (outcome: {
+            index: number;
+            payload: { text: string };
+            status: "failed";
+            error: Error;
+            stage: "send";
+          }) => void;
+        }
+      ).onPayloadDeliveryOutcome?.({
+        index: 1,
+        payload: { text: "image" },
+        status: "failed",
+        error: new Error("media upload failed"),
+        stage: "send",
+      });
+      return [{ channel: "forum", messageId: "text-message" }];
+    });
+
+    const result = await sendMessage({
+      cfg: {},
+      channel: "forum",
+      to: "123456",
+      content: "text then image",
+      bestEffort: true,
+    });
+
+    expect(result.deliveryStatus).toBe("partial_failed");
+    expect(result.sentBeforeError).toBe(true);
   });
 });

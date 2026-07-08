@@ -2758,6 +2758,10 @@ export async function runCodexAppServerAttempt(
     thread.threadId,
     activeTurnId,
     {
+      canUseAppServerSavedPath: appServer.start.transport === "stdio",
+      localCodexGeneratedImagesDir: nativeSubagentCodexHome
+        ? path.join(nativeSubagentCodexHome, "generated_images")
+        : undefined,
       nativePostToolUseRelayEnabled:
         nativeHookRelay?.allowedEvents.includes("post_tool_use") === true &&
         nativeHookRelay.shouldRelayEvent("post_tool_use"),

@@ -83,6 +83,9 @@ import {
   startOrResumeThread,
 } from "./thread-lifecycle.js";
 
+const tinyPngBase64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
+
 function flushDiagnosticEvents() {
   return waitForDiagnosticEventsDrained();
 }
@@ -3777,7 +3780,7 @@ describe("runCodexAppServerAttempt", () => {
     expect(result.timedOut).toBe(false);
   });
 
-  it("surfaces Codex-native image generation saved paths as reply media", async () => {
+  it("persists Codex-native image generation results as reply media", async () => {
     const harness = createStartedThreadHarness();
     const params = createParams(
       path.join(tempDir, "session.jsonl"),
@@ -3800,7 +3803,7 @@ describe("runCodexAppServerAttempt", () => {
               id: "ig_123",
               status: "completed",
               revisedPrompt: "A tiny blue square",
-              result: "Zm9v",
+              result: tinyPngBase64,
               savedPath: "/tmp/codex-home/generated_images/session-1/ig_123.png",
             },
           ],
@@ -3810,7 +3813,13 @@ describe("runCodexAppServerAttempt", () => {
 
     const result = await run;
     expect(result.assistantTexts).toEqual([]);
-    expect(result.toolMediaUrls).toEqual(["/tmp/codex-home/generated_images/session-1/ig_123.png"]);
+    expect(result.toolMediaUrls).toHaveLength(1);
+    expect(result.toolMediaUrls?.[0]).toContain(
+      `${path.sep}media${path.sep}tool-image-generation${path.sep}`,
+    );
+    await expect(fs.readFile(result.toolMediaUrls?.[0] ?? "")).resolves.toEqual(
+      Buffer.from(tinyPngBase64, "base64"),
+    );
   });
 
   it("does not complete on unscoped turn/completed notifications", async () => {

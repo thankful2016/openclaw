@@ -1,4 +1,7 @@
 // Codex plugin module implements event projector behavior.
+import { createHash } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import path from "node:path";
 import {
   classifyAgentHarnessTerminalOutcome,
   embeddedAgentLog,
@@ -21,6 +24,7 @@ import {
   type ToolProgressDetailMode,
 } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { emitTrustedDiagnosticEvent } from "openclaw/plugin-sdk/diagnostic-runtime";
+import { readFileWithinRoot } from "openclaw/plugin-sdk/file-access-runtime";
 import { generatedImageAssetFromBase64 } from "openclaw/plugin-sdk/image-generation";
 import type { AssistantMessage, Usage } from "openclaw/plugin-sdk/llm";
 import { saveMediaBuffer } from "openclaw/plugin-sdk/media-store";
@@ -55,6 +59,9 @@ export type CodexAppServerToolTelemetry = {
   didSendViaMessagingTool: boolean;
   messagingToolSentTexts: string[];
   messagingToolSentMediaUrls: string[];
+  messagingToolSentMediaSha256?: string[];
+  messagingToolSentMediaReceipts?: Array<{ mediaUrls: string[]; sha256?: string }>;
+  messagingToolQueuedMediaReceipts?: Array<{ mediaUrls: string[]; sha256: string }>;
   messagingToolSentTargets: MessagingToolSend[];
   messagingToolSourceReplyPayloads?: MessagingToolSourceReplyPayload[];
   heartbeatToolResponse?: HeartbeatToolResponse;
@@ -64,6 +71,8 @@ export type CodexAppServerToolTelemetry = {
 };
 
 export type CodexAppServerEventProjectorOptions = {
+  canUseAppServerSavedPath?: boolean;
+  localCodexGeneratedImagesDir?: string;
   nativePostToolUseRelayEnabled?: boolean;
   onNativeToolResultRecorded?: () => void | Promise<void>;
   trajectoryRecorder?: CodexTrajectoryRecorder | null;
@@ -190,6 +199,8 @@ export class CodexAppServerEventProjector {
   private lastNativeToolError: EmbeddedRunAttemptResult["lastToolError"];
   private readonly nativeGeneratedMediaItemIds = new Set<string>();
   private readonly nativeGeneratedMediaUrlsByItemId = new Map<string, string>();
+  private readonly nativeGeneratedMediaSha256ByItemId = new Map<string, string>();
+  private readonly nativeGeneratedMediaAliasesByItemId = new Map<string, Set<string>>();
   private readonly diagnosticToolStartedAtByItem = new Map<string, number>();
   private readonly afterToolCallObservedItemIds = new Set<string>();
   private assistantStarted = false;
@@ -978,6 +989,7 @@ export class CodexAppServerEventProjector {
       return;
     }
 
+    const savedPath = readItemString(item, "savedPath")?.trim();
     const result = readItemString(item, "result")?.trim();
     if (result) {
       await this.recordGeneratedImageResult({
@@ -985,20 +997,31 @@ export class CodexAppServerEventProjector {
         result,
         revisedPrompt: readItemString(item, "revisedPrompt"),
         eventSurface: "typed",
+        deliveryAliases:
+          savedPath && this.options.canUseAppServerSavedPath === true ? [savedPath] : undefined,
       });
       return;
     }
 
-    if (readItemString(item, "savedPath")?.trim()) {
-      this.nativeGeneratedMediaItemIds.add(item.id);
-      embeddedAgentLog.warn("codex app-server image generation omitted transferable media", {
-        boundary: "remote-app-server-to-gateway",
-        eventSurface: "typed",
-        itemId: item.id,
-        turnId: this.turnId,
-        cause: "typed item contained only an app-server-local savedPath",
-      });
+    if (!savedPath) {
+      return;
     }
+    if (this.options.canUseAppServerSavedPath === true) {
+      await this.recordLocalGeneratedImagePath({
+        itemId: item.id,
+        savedPath,
+        revisedPrompt: readItemString(item, "revisedPrompt"),
+      });
+      return;
+    }
+    this.nativeGeneratedMediaItemIds.add(item.id);
+    embeddedAgentLog.warn("codex app-server image generation omitted transferable media", {
+      boundary: "remote-app-server-to-gateway",
+      eventSurface: "typed",
+      itemId: item.id,
+      turnId: this.turnId,
+      cause: "typed item contained only an app-server-local savedPath",
+    });
   }
 
   private async recordRawGeneratedImageMedia(item: JsonObject): Promise<void> {
@@ -1018,12 +1041,77 @@ export class CodexAppServerEventProjector {
     });
   }
 
+  private async recordLocalGeneratedImagePath(params: {
+    itemId: string;
+    savedPath: string;
+    revisedPrompt?: string;
+  }): Promise<void> {
+    this.nativeGeneratedMediaItemIds.add(params.itemId);
+    const generatedImagesDir = this.options.localCodexGeneratedImagesDir;
+    if (!generatedImagesDir) {
+      embeddedAgentLog.warn("codex app-server image generation local path was not transferable", {
+        eventSurface: "typed",
+        itemId: params.itemId,
+        turnId: this.turnId,
+        cause: "local Codex generated-images directory is unavailable",
+      });
+      return;
+    }
+    try {
+      const [absoluteGeneratedImagesDir, absoluteSavedPath] = await Promise.all([
+        realpath(generatedImagesDir),
+        realpath(params.savedPath),
+      ]);
+      const relativePath = path.relative(absoluteGeneratedImagesDir, absoluteSavedPath);
+      if (
+        !relativePath ||
+        relativePath.startsWith(`..${path.sep}`) ||
+        relativePath === ".." ||
+        path.isAbsolute(relativePath)
+      ) {
+        throw new Error("savedPath is outside the local Codex generated-images directory");
+      }
+      const maxBytes = resolveGeneratedImageMaxBytes(this.params.config);
+      const { buffer } = await readFileWithinRoot({
+        rootDir: absoluteGeneratedImagesDir,
+        relativePath,
+        rejectHardlinks: true,
+        allowSymlinkTargetWithinRoot: false,
+        maxBytes,
+      });
+      await this.recordGeneratedImageResult({
+        itemId: params.itemId,
+        result: buffer.toString("base64"),
+        revisedPrompt: params.revisedPrompt,
+        eventSurface: "typed",
+        deliveryAliases: [params.savedPath],
+      });
+    } catch (error) {
+      embeddedAgentLog.warn("codex app-server image generation local path was not transferable", {
+        eventSurface: "typed",
+        itemId: params.itemId,
+        turnId: this.turnId,
+        error,
+      });
+    }
+  }
+
   private async recordGeneratedImageResult(params: {
     itemId: string;
     result: string;
     revisedPrompt?: string;
     eventSurface: "raw" | "typed";
+    deliveryAliases?: string[];
   }): Promise<void> {
+    if (params.deliveryAliases?.length) {
+      const aliases = this.nativeGeneratedMediaAliasesByItemId.get(params.itemId) ?? new Set();
+      for (const alias of params.deliveryAliases) {
+        if (alias.trim()) {
+          aliases.add(alias.trim());
+        }
+      }
+      this.nativeGeneratedMediaAliasesByItemId.set(params.itemId, aliases);
+    }
     if (this.nativeGeneratedMediaUrlsByItemId.has(params.itemId)) {
       this.nativeGeneratedMediaItemIds.add(params.itemId);
       return;
@@ -1071,6 +1159,7 @@ export class CodexAppServerEventProjector {
       this.recordNativeGeneratedMediaUrl({
         itemId,
         mediaUrl: saved.path,
+        sha256: createHash("sha256").update(asset.buffer).digest("hex"),
       });
     } catch (error) {
       embeddedAgentLog.warn("codex app-server image generation result save failed", {
@@ -1083,12 +1172,21 @@ export class CodexAppServerEventProjector {
     }
   }
 
-  private recordNativeGeneratedMediaUrl(params: { itemId: string; mediaUrl: string }): void {
+  private recordNativeGeneratedMediaUrl(params: {
+    itemId: string;
+    mediaUrl: string;
+    sha256?: string;
+  }): void {
     if (this.nativeGeneratedMediaUrlsByItemId.has(params.itemId)) {
       this.nativeGeneratedMediaItemIds.add(params.itemId);
       return;
     }
     this.nativeGeneratedMediaUrlsByItemId.set(params.itemId, params.mediaUrl);
+    if (params.sha256) {
+      this.nativeGeneratedMediaSha256ByItemId.set(params.itemId, params.sha256);
+    } else {
+      this.nativeGeneratedMediaSha256ByItemId.delete(params.itemId);
+    }
     this.nativeGeneratedMediaItemIds.add(params.itemId);
   }
 
@@ -1096,10 +1194,70 @@ export class CodexAppServerEventProjector {
     const mediaUrls = new Set(
       toolTelemetry.toolMediaUrls?.map((url) => url.trim()).filter(Boolean) ?? [],
     );
-    if ((toolTelemetry.messagingToolSentMediaUrls?.length ?? 0) === 0) {
-      for (const mediaUrl of this.nativeGeneratedMediaUrlsByItemId.values()) {
-        mediaUrls.add(mediaUrl);
+    const ownedMediaReceipts = toolTelemetry.messagingToolSentMediaReceipts
+      ? [
+          ...toolTelemetry.messagingToolSentMediaReceipts,
+          ...(toolTelemetry.messagingToolQueuedMediaReceipts ?? []),
+        ]
+      : toolTelemetry.messagingToolQueuedMediaReceipts;
+    const deliveryReceipts = ownedMediaReceipts?.map((receipt) => ({
+      mediaUrls: new Set(receipt.mediaUrls.map((url) => url.trim()).filter(Boolean)),
+      sha256: receipt.sha256,
+    }));
+    const countValues = (values: string[]): Map<string, number> => {
+      const counts = new Map<string, number>();
+      for (const value of values.map((entry) => entry.trim()).filter(Boolean)) {
+        counts.set(value, (counts.get(value) ?? 0) + 1);
       }
+      return counts;
+    };
+    const consume = (counts: Map<string, number>, value: string | undefined): boolean => {
+      if (!value) {
+        return false;
+      }
+      const count = counts.get(value) ?? 0;
+      if (count === 0) {
+        return false;
+      }
+      if (count === 1) {
+        counts.delete(value);
+      } else {
+        counts.set(value, count - 1);
+      }
+      return true;
+    };
+    const sentMediaUrlCounts = countValues(toolTelemetry.messagingToolSentMediaUrls);
+    const sentMediaSha256Counts = countValues(toolTelemetry.messagingToolSentMediaSha256 ?? []);
+    for (const [itemId, mediaUrl] of this.nativeGeneratedMediaUrlsByItemId) {
+      const sha256 = this.nativeGeneratedMediaSha256ByItemId.get(itemId);
+      const aliases = this.nativeGeneratedMediaAliasesByItemId.get(itemId);
+      let matchedDelivery = false;
+      if (deliveryReceipts) {
+        const receiptIndex = deliveryReceipts.findIndex((receipt) => {
+          const digestMatches = Boolean(sha256 && receipt.sha256 === sha256);
+          const digestConflicts = Boolean(sha256 && receipt.sha256 && receipt.sha256 !== sha256);
+          const pathMatches =
+            receipt.mediaUrls.has(mediaUrl) ||
+            Boolean(aliases && [...aliases].some((alias) => receipt.mediaUrls.has(alias)));
+          return digestMatches || (pathMatches && !digestConflicts);
+        });
+        if (receiptIndex >= 0) {
+          deliveryReceipts.splice(receiptIndex, 1);
+          matchedDelivery = true;
+        }
+      } else {
+        matchedDelivery = consume(sentMediaUrlCounts, mediaUrl);
+        if (!matchedDelivery && aliases) {
+          matchedDelivery = [...aliases].some((alias) => consume(sentMediaUrlCounts, alias));
+        }
+        if (!matchedDelivery) {
+          matchedDelivery = consume(sentMediaSha256Counts, sha256);
+        }
+      }
+      if (matchedDelivery) {
+        continue;
+      }
+      mediaUrls.add(mediaUrl);
     }
     return mediaUrls.size > 0 ? [...mediaUrls] : toolTelemetry.toolMediaUrls;
   }

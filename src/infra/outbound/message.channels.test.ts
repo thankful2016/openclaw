@@ -40,6 +40,7 @@ function gatewayCall(): {
   url?: string;
   token?: string;
   timeoutMs?: number;
+  expectFinal?: boolean;
   params?: Record<string, unknown>;
 } {
   const [call] = callGatewayMock.mock.calls;
@@ -54,6 +55,7 @@ function gatewayCall(): {
     url?: string;
     token?: string;
     timeoutMs?: number;
+    expectFinal?: boolean;
     params?: Record<string, unknown>;
   };
 }
@@ -283,8 +285,10 @@ describe("gateway url override hardening", () => {
     params: Partial<Parameters<typeof sendMessage>[0]> = {},
   ) => {
     setThreadChatGatewayRegistry();
-    callGatewayMock.mockResolvedValueOnce({
-      messageId: params.agentId ? "m-agent" : "m1",
+    callGatewayMock.mockImplementationOnce(async () => {
+      return {
+        messageId: params.agentId ? "m-agent" : "m1",
+      };
     });
     await sendMessage({
       cfg: {},
@@ -295,6 +299,124 @@ describe("gateway url override hardening", () => {
     });
     return gatewayCall();
   };
+
+  it("keeps managed gateway media on the existing v4 request shape", async () => {
+    const onDurableQueueAccepted = vi.fn();
+    const call = await sendThreadChatGatewayMessage({
+      mediaUrl: "/state/delivery-queue-media/image.png",
+      mediaUrls: ["/state/delivery-queue-media/image.png"],
+      cleanupMediaIds: ["image.png"],
+      onDurableQueueAccepted,
+    });
+
+    expect(onDurableQueueAccepted).not.toHaveBeenCalled();
+    expect(call.params).not.toHaveProperty("cleanupMediaIds");
+    expect(call.params).not.toHaveProperty("enqueueDeadlineMs");
+    expect(call.expectFinal).toBe(false);
+  });
+
+  it("keeps the handoff lease across an ambiguous gateway failure", async () => {
+    setThreadChatGatewayRegistry();
+    const error = new Error("connection reset after request write") as Error & {
+      requestStarted: boolean;
+    };
+    error.name = "GatewayTransportError";
+    error.requestStarted = true;
+    callGatewayMock.mockRejectedValueOnce(error);
+    const onDurableQueueAccepted = vi.fn();
+    const onAmbiguousMediaHandoff = vi.fn();
+
+    await expect(
+      sendMessage({
+        cfg: {},
+        to: "channel:town-square",
+        content: "image",
+        channel: "threadchat",
+        mediaUrl: "/state/delivery-queue-media/image.png",
+        cleanupMediaIds: ["image.png"],
+        onDurableQueueAccepted,
+        onAmbiguousMediaHandoff,
+      }),
+    ).rejects.toThrow("connection reset after request write");
+
+    expect(onDurableQueueAccepted).not.toHaveBeenCalled();
+    expect(onAmbiguousMediaHandoff).toHaveBeenCalledTimes(1);
+    expect(gatewayCall().params).not.toHaveProperty("cleanupMediaIds");
+  });
+
+  it("keeps the handoff lease when an abort follows gateway request dispatch", async () => {
+    setThreadChatGatewayRegistry();
+    const error = new Error("gateway request aborted for send") as Error & {
+      requestStarted: boolean;
+    };
+    error.name = "AbortError";
+    error.requestStarted = true;
+    callGatewayMock.mockRejectedValueOnce(error);
+    const onDurableQueueAccepted = vi.fn();
+    const onAmbiguousMediaHandoff = vi.fn();
+
+    await expect(
+      sendMessage({
+        cfg: {},
+        to: "channel:town-square",
+        content: "image",
+        channel: "threadchat",
+        mediaUrl: "/state/delivery-queue-media/image.png",
+        cleanupMediaIds: ["image.png"],
+        onDurableQueueAccepted,
+        onAmbiguousMediaHandoff,
+      }),
+    ).rejects.toThrow("gateway request aborted for send");
+
+    expect(onDurableQueueAccepted).not.toHaveBeenCalled();
+    expect(onAmbiguousMediaHandoff).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not hand off ownership when the gateway rejects before enqueue", async () => {
+    setThreadChatGatewayRegistry();
+    callGatewayMock.mockRejectedValueOnce(new Error("authentication failed"));
+    const onDurableQueueAccepted = vi.fn();
+
+    await expect(
+      sendMessage({
+        cfg: {},
+        to: "channel:town-square",
+        content: "image",
+        channel: "threadchat",
+        mediaUrl: "/state/delivery-queue-media/image.png",
+        cleanupMediaIds: ["image.png"],
+        onDurableQueueAccepted,
+      }),
+    ).rejects.toThrow("authentication failed");
+
+    expect(onDurableQueueAccepted).not.toHaveBeenCalled();
+  });
+
+  it("reconciles retryable legacy gateway failures without new request fields", async () => {
+    setThreadChatGatewayRegistry();
+    const error = new Error("platform send failed after enqueue") as Error & {
+      retryable: boolean;
+    };
+    error.name = "GatewayClientRequestError";
+    error.retryable = true;
+    callGatewayMock.mockRejectedValueOnce(error);
+    const onDurableQueueAccepted = vi.fn();
+
+    await expect(
+      sendMessage({
+        cfg: {},
+        to: "channel:town-square",
+        content: "image",
+        channel: "threadchat",
+        mediaUrl: "/state/delivery-queue-media/image.png",
+        cleanupMediaIds: ["image.png"],
+        onDurableQueueAccepted,
+      }),
+    ).rejects.toThrow("platform send failed after enqueue");
+
+    expect(onDurableQueueAccepted).toHaveBeenCalledTimes(1);
+    expect(gatewayCall().params).not.toHaveProperty("cleanupMediaIds");
+  });
 
   it.each([
     {

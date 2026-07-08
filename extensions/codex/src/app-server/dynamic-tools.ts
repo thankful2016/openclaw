@@ -53,6 +53,13 @@ import type {
   JsonValue,
 } from "./protocol.js";
 
+const MESSAGE_TOOL_MEDIA_RECEIPT_REGISTRY = Symbol.for(
+  "openclaw.message-tool.media-receipt-registry.v1",
+);
+const MESSAGE_TOOL_QUEUED_MEDIA_RECEIPT_REGISTRY = Symbol.for(
+  "openclaw.message-tool.queued-media-receipt-registry.v1",
+);
+
 type CodexDynamicToolHookContext = {
   agentId?: string;
   config?: EmbeddedRunAttemptParams["config"];
@@ -116,6 +123,9 @@ export type CodexDynamicToolBridge = {
     didSendViaMessagingTool: boolean;
     messagingToolSentTexts: string[];
     messagingToolSentMediaUrls: string[];
+    messagingToolSentMediaSha256: string[];
+    messagingToolSentMediaReceipts: Array<{ mediaUrls: string[]; sha256?: string }>;
+    messagingToolQueuedMediaReceipts: Array<{ mediaUrls: string[]; sha256: string }>;
     messagingToolSentTargets: MessagingToolSend[];
     messagingToolSourceReplyPayloads: MessagingToolSourceReplyPayload[];
     heartbeatToolResponse?: HeartbeatToolResponse;
@@ -178,6 +188,9 @@ export function createCodexDynamicToolBridge(params: {
     didSendViaMessagingTool: false,
     messagingToolSentTexts: [],
     messagingToolSentMediaUrls: [],
+    messagingToolSentMediaSha256: [],
+    messagingToolSentMediaReceipts: [],
+    messagingToolQueuedMediaReceipts: [],
     messagingToolSentTargets: [],
     messagingToolSourceReplyPayloads: [],
     toolMediaUrls: [],
@@ -286,6 +299,13 @@ export function createCodexDynamicToolBridge(params: {
           call.callId,
           toolResultHookContext.runId,
         );
+        const trustedMediaReceipts = collectTrustedMessageMediaReceipts(rawResult);
+        telemetry.messagingToolQueuedMediaReceipts.push(
+          ...collectMessageMediaReceiptsFromRegistry(
+            rawResult,
+            MESSAGE_TOOL_QUEUED_MEDIA_RECEIPT_REGISTRY,
+          ),
+        );
         const telemetryRawResult = sanitizeToolResult(rawResult);
         const rawIsError = isCodexToolResultError(rawResult);
         const middlewareResult = await middlewareRunner.applyToolResultMiddleware({
@@ -341,11 +361,12 @@ export function createCodexDynamicToolBridge(params: {
           !rawIsError && messagingTarget
             ? extractMessagingToolSendResult(messagingTarget, telemetryRawResult)
             : messagingTarget;
-        collectToolTelemetry({
+        await collectToolTelemetry({
           toolName,
           args: executedArgs,
           result,
           mediaTrustResult: telemetryRawResult,
+          trustedMediaReceipts,
           telemetry,
           isError: resultIsError,
           messagingTarget: confirmedMessagingTarget,
@@ -386,6 +407,14 @@ export function createCodexDynamicToolBridge(params: {
         executionPrevented =
           executionPrevented ||
           consumePreExecutionBlockedToolCall(call.callId, toolResultHookContext.runId);
+        if (isMessagingTool(toolName) && isMessagingToolSendAction(toolName, executedArgs)) {
+          telemetry.messagingToolQueuedMediaReceipts.push(
+            ...collectMessageMediaReceiptsFromRegistry(
+              error,
+              MESSAGE_TOOL_QUEUED_MEDIA_RECEIPT_REGISTRY,
+            ),
+          );
+        }
         const failedResult = failedToolResult(errorMessage);
         finalizeToolTerminalPresentation({
           toolCallId: call.callId,
@@ -397,7 +426,7 @@ export function createCodexDynamicToolBridge(params: {
           toolCallOrdinal: options?.toolCallOrdinal,
         });
         notifyAgentToolResult(options?.onAgentToolResult, toolName, failedResult, true);
-        collectToolTelemetry({
+        await collectToolTelemetry({
           toolName,
           args: executedArgs,
           result: undefined,
@@ -760,18 +789,278 @@ function composeAbortSignals(...signals: Array<AbortSignal | undefined>): AbortS
   return AbortSignal.any(activeSignals);
 }
 
-function collectToolTelemetry(params: {
+function collectMessagingMediaUrlsFromRecord(record: Record<string, unknown>): string[] {
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  const push = (value: unknown) => {
+    if (typeof value !== "string") {
+      return;
+    }
+    const url = value.trim();
+    if (url && !seen.has(url)) {
+      seen.add(url);
+      urls.push(url);
+    }
+  };
+  for (const candidate of [
+    record.media,
+    record.mediaUrl,
+    record.media_url,
+    record.path,
+    record.filePath,
+    record.fileUrl,
+    record.image,
+  ]) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      push(candidate);
+      break;
+    }
+  }
+  for (const candidate of [record.mediaUrls, record.media_urls]) {
+    if (Array.isArray(candidate)) {
+      candidate.forEach(push);
+    }
+  }
+  if (Array.isArray(record.attachments)) {
+    for (const attachment of record.attachments) {
+      if (!isRecord(attachment)) {
+        continue;
+      }
+      for (const candidate of [
+        attachment.media,
+        attachment.mediaUrl,
+        attachment.media_url,
+        attachment.path,
+        attachment.filePath,
+        attachment.fileUrl,
+        attachment.url,
+      ]) {
+        push(candidate);
+      }
+    }
+  }
+  return urls;
+}
+
+function collectMessagingMediaUrlsFromToolResult(value: unknown): string[] {
+  const urls: string[] = [];
+  const seen = new Set<string>();
+  const visit = (candidate: unknown, depth: number) => {
+    if (candidate == null || depth > 6) {
+      return;
+    }
+    if (typeof candidate === "string") {
+      try {
+        visit(JSON.parse(candidate), depth + 1);
+      } catch {
+        // Non-JSON text cannot carry a structured media receipt.
+      }
+      return;
+    }
+    if (Array.isArray(candidate)) {
+      candidate.forEach((entry) => visit(entry, depth + 1));
+      return;
+    }
+    if (!isRecord(candidate)) {
+      return;
+    }
+    for (const url of collectMessagingMediaUrlsFromRecord(candidate)) {
+      if (!seen.has(url)) {
+        seen.add(url);
+        urls.push(url);
+      }
+    }
+    for (const key of ["details", "payload", "result", "sendResult", "content", "text"]) {
+      visit(candidate[key], depth + 1);
+    }
+  };
+  visit(value, 0);
+  return urls;
+}
+
+function isFullyDeliveredMessagingToolResult(params: {
+  args: Record<string, unknown>;
+  result: unknown;
+}): boolean {
+  if (params.args.dryRun === true) {
+    return false;
+  }
+  let delivered = false;
+  let nonDelivery = false;
+  const visit = (value: unknown, depth: number) => {
+    if (value == null || depth > 6) {
+      return;
+    }
+    if (typeof value === "string") {
+      try {
+        visit(JSON.parse(value), depth + 1);
+      } catch {
+        // Plain text is not delivery evidence.
+      }
+      return;
+    }
+    if (Array.isArray(value)) {
+      value.forEach((entry) => visit(entry, depth + 1));
+      return;
+    }
+    if (!isRecord(value)) {
+      return;
+    }
+    const statuses = [value.deliveryStatus, value.status]
+      .filter((status): status is string => typeof status === "string")
+      .map((status) => status.trim().toLowerCase());
+    const removed = value.removed;
+    if (
+      value.sentBeforeError === true ||
+      value.visibleReplySent === true ||
+      removed === null ||
+      removed === false ||
+      removed === 0 ||
+      (Array.isArray(removed) && removed.length === 0) ||
+      value.applied === false ||
+      value.changed === false ||
+      value.created === false ||
+      value.deleted === false ||
+      value.sent === false ||
+      value.ok === false ||
+      value.success === false ||
+      value.updated === false ||
+      statuses.some((status) =>
+        [
+          "partial_failed",
+          "failed",
+          "error",
+          "suppressed",
+          "dry_run",
+          "skipped",
+          "noop",
+          "no_op",
+          "not_found",
+        ].includes(status),
+      )
+    ) {
+      nonDelivery = true;
+    }
+    if (statuses.includes("sent")) {
+      delivered = true;
+    }
+    if (value.ok === true) {
+      delivered = true;
+    }
+    if (
+      typeof value.messageId === "string" &&
+      value.messageId.trim() &&
+      !["skipped", "suppressed"].includes(value.messageId.trim().toLowerCase())
+    ) {
+      delivered = true;
+    }
+    for (const key of ["details", "payload", "result", "sendResult", "content", "text"]) {
+      visit(value[key], depth + 1);
+    }
+  };
+  visit(params.result, 0);
+  return delivered && !nonDelivery;
+}
+
+function resultHasStrongProviderReceipt(value: unknown, depth = 0): boolean {
+  if (value == null || depth > 6) {
+    return false;
+  }
+  if (typeof value === "string") {
+    try {
+      return resultHasStrongProviderReceipt(JSON.parse(value), depth + 1);
+    } catch {
+      return false;
+    }
+  }
+  if (Array.isArray(value)) {
+    return value.some((entry) => resultHasStrongProviderReceipt(entry, depth + 1));
+  }
+  if (!isRecord(value)) {
+    return false;
+  }
+  if (
+    [value.deliveryStatus, value.status].some(
+      (status) => typeof status === "string" && status.trim().toLowerCase() === "sent",
+    ) ||
+    (typeof value.messageName === "string" && value.messageName.trim()) ||
+    (typeof value.messageId === "string" &&
+      value.messageId.trim() &&
+      !["skipped", "suppressed"].includes(value.messageId.trim().toLowerCase()))
+  ) {
+    return true;
+  }
+  return ["details", "payload", "result", "sendResult", "content", "text"].some((key) =>
+    resultHasStrongProviderReceipt(value[key], depth + 1),
+  );
+}
+
+async function collectToolTelemetry(params: {
   toolName: string;
   args: Record<string, unknown>;
   result: AgentToolResult<unknown> | undefined;
   mediaTrustResult?: unknown;
+  trustedMediaReceipts?: Array<{ mediaUrls: string[]; sha256: string }>;
   telemetry: CodexDynamicToolBridge["telemetry"];
   isError: boolean;
   messagingTarget?: MessagingToolSend;
-}): void {
+}): Promise<void> {
   if (params.isError) {
     return;
   }
+  const isMessagingSend =
+    isMessagingTool(params.toolName) && isMessagingToolSendAction(params.toolName, params.args);
+  const deliveryResult = params.mediaTrustResult ?? params.result;
+  const didFullyDeliverMessagingResult =
+    isMessagingSend &&
+    isFullyDeliveredMessagingToolResult({
+      args: params.args,
+      result: deliveryResult,
+    });
+  const resultMediaUrls = didFullyDeliverMessagingResult
+    ? collectMessagingMediaUrlsFromToolResult(deliveryResult)
+    : [];
+  const requestedMediaUrls = didFullyDeliverMessagingResult
+    ? collectMessagingMediaUrlsFromRecord(params.args)
+    : [];
+  const singleProviderMediaConfirmed =
+    requestedMediaUrls.length === 1 &&
+    resultMediaUrls.length === 0 &&
+    resultHasStrongProviderReceipt(deliveryResult);
+  const argumentMediaUrls = singleProviderMediaConfirmed
+    ? requestedMediaUrls
+    : resultMediaUrls.length === 0
+      ? []
+      : requestedMediaUrls.length === 1
+        ? requestedMediaUrls
+        : requestedMediaUrls.filter((url) => resultMediaUrls.includes(url));
+  const trustedMediaReceipts = didFullyDeliverMessagingResult
+    ? (params.trustedMediaReceipts ?? [])
+    : [];
+  const strongProviderReceipt = resultHasStrongProviderReceipt(deliveryResult);
+  const singleRewrittenMediaConfirmed =
+    requestedMediaUrls.length <= 1 &&
+    resultMediaUrls.length === 1 &&
+    trustedMediaReceipts.length === 1 &&
+    strongProviderReceipt;
+  const acknowledgedTrustedMediaReceipts =
+    resultMediaUrls.length > 0
+      ? (() => {
+          const matched = trustedMediaReceipts.filter((receipt) =>
+            receipt.mediaUrls.some((url) => resultMediaUrls.includes(url)),
+          );
+          return matched.length > 0
+            ? matched
+            : singleRewrittenMediaConfirmed
+              ? trustedMediaReceipts
+              : [];
+        })()
+      : trustedMediaReceipts.length === 1 && requestedMediaUrls.length <= 1 && strongProviderReceipt
+        ? trustedMediaReceipts
+        : [];
+  const sentMediaSha256 = acknowledgedTrustedMediaReceipts.map((receipt) => receipt.sha256);
+  // Successful message sends own their result media. Re-projecting those
+  // paths as final reply media causes a duplicate upload after cleanup.
   if (!params.isError && params.toolName === "cron" && isCronAddAction(params.args)) {
     params.telemetry.successfulCronAdds = (params.telemetry.successfulCronAdds ?? 0) + 1;
   }
@@ -781,7 +1070,7 @@ function collectToolTelemetry(params: {
       params.telemetry.heartbeatToolResponse = response;
     }
   }
-  if (!params.isError && params.result) {
+  if (!isMessagingSend && params.result) {
     const media = extractToolResultMediaArtifact(params.result);
     if (media) {
       const mediaUrls = filterToolResultMediaUrls(
@@ -801,10 +1090,7 @@ function collectToolTelemetry(params: {
       }
     }
   }
-  if (
-    !isMessagingTool(params.toolName) ||
-    !isMessagingToolSendAction(params.toolName, params.args)
-  ) {
+  if (!isMessagingSend) {
     return;
   }
   params.telemetry.didSendViaMessagingTool = true;
@@ -817,8 +1103,38 @@ function collectToolTelemetry(params: {
   if (text) {
     params.telemetry.messagingToolSentTexts.push(text);
   }
-  const mediaUrls = collectMediaUrls(params.args);
-  params.telemetry.messagingToolSentMediaUrls.push(...mediaUrls);
+  params.telemetry.messagingToolSentMediaSha256.push(...sentMediaSha256);
+  const receipts: Array<{ mediaUrls: string[]; sha256?: string }> =
+    acknowledgedTrustedMediaReceipts.map((receipt) => ({
+      mediaUrls: [...receipt.mediaUrls],
+      sha256: receipt.sha256,
+    }));
+  const argumentAliasGroups =
+    singleRewrittenMediaConfirmed && requestedMediaUrls.length === 0
+      ? [[...trustedMediaReceipts[0].mediaUrls, resultMediaUrls[0]]]
+      : argumentMediaUrls.length === 1 && resultMediaUrls.length === 1
+        ? [[argumentMediaUrls[0], resultMediaUrls[0]]]
+        : argumentMediaUrls.map((url) => [url]);
+  for (const aliases of argumentAliasGroups) {
+    const existingReceipt = receipts.find((receipt) =>
+      aliases.some((alias) => receipt.mediaUrls.includes(alias)),
+    );
+    if (existingReceipt) {
+      existingReceipt.mediaUrls = [...new Set([...existingReceipt.mediaUrls, ...aliases])];
+      continue;
+    }
+    receipts.push({
+      mediaUrls: [...new Set(aliases)],
+    });
+  }
+  for (const resultMediaUrl of resultMediaUrls) {
+    if (!receipts.some((receipt) => receipt.mediaUrls.includes(resultMediaUrl))) {
+      receipts.push({ mediaUrls: [resultMediaUrl] });
+    }
+  }
+  const acknowledgedMediaUrls = [...new Set(receipts.flatMap((receipt) => receipt.mediaUrls))];
+  params.telemetry.messagingToolSentMediaUrls.push(...acknowledgedMediaUrls);
+  params.telemetry.messagingToolSentMediaReceipts.push(...receipts);
   params.telemetry.messagingToolSentTargets.push({
     ...(params.messagingTarget ?? {
       tool: params.toolName,
@@ -828,8 +1144,53 @@ function collectToolTelemetry(params: {
       threadId: readFirstString(params.args, ["threadId", "thread_id", "messageThreadId"]),
     }),
     ...(text ? { text } : {}),
-    ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
+    ...(acknowledgedMediaUrls.length > 0 ? { mediaUrls: acknowledgedMediaUrls } : {}),
   });
+}
+
+function collectTrustedMessageMediaReceipts(
+  value: unknown,
+): Array<{ mediaUrls: string[]; sha256: string }> {
+  return collectMessageMediaReceiptsFromRegistry(value, MESSAGE_TOOL_MEDIA_RECEIPT_REGISTRY);
+}
+
+function collectMessageMediaReceiptsFromRegistry(
+  value: unknown,
+  registryKey: symbol,
+): Array<{ mediaUrls: string[]; sha256: string }> {
+  if ((typeof value !== "object" && typeof value !== "function") || value === null) {
+    return [];
+  }
+  const registry = Reflect.get(globalThis, registryKey);
+  const candidate =
+    registry instanceof WeakMap
+      ? (registry as WeakMap<object, unknown>).get(value as object)
+      : undefined;
+  if (!Array.isArray(candidate)) {
+    return [];
+  }
+  const receipts: Array<{ mediaUrls: string[]; sha256: string }> = [];
+  for (const receipt of candidate) {
+    if (
+      !isRecord(receipt) ||
+      !Array.isArray(receipt.mediaUrls) ||
+      typeof receipt.sha256 !== "string" ||
+      !/^[a-f0-9]{64}$/iu.test(receipt.sha256.trim())
+    ) {
+      continue;
+    }
+    const mediaUrls = receipt.mediaUrls
+      .filter((url): url is string => typeof url === "string" && url.trim().length > 0)
+      .map((url) => url.trim());
+    if (mediaUrls.length === 0) {
+      continue;
+    }
+    receipts.push({
+      mediaUrls: [...new Set(mediaUrls)],
+      sha256: receipt.sha256.trim().toLowerCase(),
+    });
+  }
+  return receipts;
 }
 
 function extractInternalSourceReplyPayload(
@@ -843,7 +1204,7 @@ function extractInternalSourceReplyPayload(
     return undefined;
   }
   const text = readFirstString(rawPayload, ["text", "message"]);
-  const mediaUrls = collectMediaUrls(rawPayload);
+  const mediaUrls = collectMessagingMediaUrlsFromRecord(rawPayload);
   const mediaUrl =
     typeof rawPayload.mediaUrl === "string" && rawPayload.mediaUrl.trim()
       ? rawPayload.mediaUrl.trim()
@@ -1086,53 +1447,6 @@ function readFirstString(record: Record<string, unknown>, keys: string[]): strin
     }
   }
   return undefined;
-}
-
-function collectMediaUrls(record: Record<string, unknown>): string[] {
-  const urls: string[] = [];
-  const pushMediaUrl = (value: unknown) => {
-    if (typeof value === "string" && value.trim()) {
-      urls.push(value.trim());
-    }
-  };
-  const pushAttachment = (value: unknown) => {
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-      return;
-    }
-    const attachment = value as Record<string, unknown>;
-    for (const key of ["media", "mediaUrl", "path", "filePath", "fileUrl", "url"]) {
-      pushMediaUrl(attachment[key]);
-    }
-  };
-  for (const key of [
-    "media",
-    "mediaUrl",
-    "media_url",
-    "path",
-    "filePath",
-    "fileUrl",
-    "imageUrl",
-    "image_url",
-  ]) {
-    const value = record[key];
-    pushMediaUrl(value);
-  }
-  for (const key of ["mediaUrls", "media_urls", "imageUrls", "image_urls"]) {
-    const value = record[key];
-    if (!Array.isArray(value)) {
-      continue;
-    }
-    for (const entry of value) {
-      pushMediaUrl(entry);
-    }
-  }
-  const attachments = record.attachments;
-  if (Array.isArray(attachments)) {
-    for (const attachment of attachments) {
-      pushAttachment(attachment);
-    }
-  }
-  return urls;
 }
 
 function isCronAddAction(args: Record<string, unknown>): boolean {

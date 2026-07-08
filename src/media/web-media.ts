@@ -19,7 +19,7 @@ import { assertNoWindowsNetworkPath, safeFileURLToPath } from "../infra/local-fi
 import type { PinnedDispatcherPolicy, SsrFPolicy } from "../infra/net/ssrf.js";
 import { resolvePreferredOpenClawTmpDir } from "../infra/tmp-openclaw-dir.js";
 import { getActivePluginRegistry } from "../plugins/runtime.js";
-import { resolveUserPath } from "../utils.js";
+import { resolveConfigDir, resolveUserPath } from "../utils.js";
 import { readRemoteMediaBuffer } from "./fetch.js";
 import {
   assertLocalMediaAllowed,
@@ -287,9 +287,10 @@ function isPathInsideRoot(filePath: string | undefined, root: string): boolean {
 
 function resolveLocalMediaFileName(filePath: string): string | undefined {
   const fileName = basenameFromAnyPath(filePath) || undefined;
-  return fileName && isPathInsideRoot(filePath, getMediaDir())
-    ? extractOriginalFilename(fileName)
-    : fileName;
+  const isManagedMedia =
+    isPathInsideRoot(filePath, getMediaDir()) ||
+    isPathInsideRoot(filePath, path.join(resolveConfigDir(), "delivery-queue-media"));
+  return fileName && isManagedMedia ? extractOriginalFilename(fileName) : fileName;
 }
 
 function hasHtmlDocumentShape(text: string): boolean {

@@ -549,6 +549,7 @@ export async function handleTelegramAction(
       ok: true,
       messageId: result.messageId,
       chatId: result.chatId,
+      ...(mediaUrls.length > 0 ? { mediaUrls } : {}),
     });
   }
 

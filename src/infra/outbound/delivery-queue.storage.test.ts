@@ -1,8 +1,15 @@
 // Verifies SQLite-backed outbound queue storage, metadata, failure updates,
 // recovery-state markers, and failed-entry moves.
+import fs from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { cleanOldMedia } from "../../media/store.js";
 import { openOpenClawStateDatabase } from "../../state/openclaw-state-db.js";
+import {
+  deleteDeliveryQueueMediaBuffer,
+  resolveDeliveryQueueMediaIdFromPath,
+} from "./delivery-queue-media.js";
+import { scheduleAmbiguousDeliveryQueueMediaReconciliation } from "./delivery-queue-storage.js";
 import {
   ackDelivery,
   enqueueDelivery,
@@ -19,6 +26,27 @@ describe("delivery-queue storage", () => {
   const enqueueTextDelivery = (params: Parameters<typeof enqueueDelivery>[0], rootDir = tmpDir()) =>
     enqueueDelivery(params, rootDir);
 
+  async function withStateDir<T>(run: () => Promise<T>): Promise<T> {
+    const previous = process.env.OPENCLAW_STATE_DIR;
+    process.env.OPENCLAW_STATE_DIR = tmpDir();
+    try {
+      return await run();
+    } finally {
+      if (previous === undefined) {
+        delete process.env.OPENCLAW_STATE_DIR;
+      } else {
+        process.env.OPENCLAW_STATE_DIR = previous;
+      }
+    }
+  }
+
+  async function writeManagedOutboundMedia(id: string): Promise<string> {
+    const mediaPath = path.join(tmpDir(), "delivery-queue-media", id);
+    await fs.mkdir(path.dirname(mediaPath), { recursive: true });
+    await fs.writeFile(mediaPath, "staged image bytes");
+    return mediaPath;
+  }
+
   function readStatus(id: string): string | undefined {
     const { db } = openOpenClawStateDatabase({
       env: { ...process.env, OPENCLAW_STATE_DIR: tmpDir() },
@@ -30,6 +58,13 @@ describe("delivery-queue storage", () => {
   }
 
   describe("enqueue + ack lifecycle", () => {
+    it("recognizes safe managed-media IDs whose filename begins with two dots", () => {
+      const mediaId = "..report---a1b2c3d4-5678-90ab-cdef-1234567890ab.png";
+      const mediaPath = path.join(tmpDir(), "delivery-queue-media", mediaId);
+
+      expect(resolveDeliveryQueueMediaIdFromPath(mediaPath, tmpDir())).toBe(mediaId);
+    });
+
     it("creates and removes a queue entry", async () => {
       const id = await enqueueTextDelivery(
         {
@@ -115,6 +150,111 @@ describe("delivery-queue storage", () => {
 
       expect(await loadPendingDeliveries(tmpDir())).toHaveLength(0);
       expect(readStatus(id)).toBeUndefined();
+    });
+
+    it("removes acknowledged staged media owned by the queue entry", async () => {
+      await withStateDir(async () => {
+        const mediaId = "staged-image.png";
+        const mediaPath = await writeManagedOutboundMedia(mediaId);
+        const ordinaryMediaPath = path.join(tmpDir(), "media", "outbound", "expired-image.png");
+        await fs.mkdir(path.dirname(ordinaryMediaPath), { recursive: true });
+        await fs.writeFile(ordinaryMediaPath, "expired image bytes");
+        const expiredTime = new Date(Date.now() - 60_000);
+        await Promise.all([
+          fs.utimes(mediaPath, expiredTime, expiredTime),
+          fs.utimes(ordinaryMediaPath, expiredTime, expiredTime),
+        ]);
+        const id = await enqueueTextDelivery({
+          channel: "directchat",
+          to: "+1",
+          payloads: [{ text: "image" }],
+          cleanupMediaIds: [mediaId],
+        });
+
+        expect(readQueuedEntry(tmpDir(), id).cleanupMediaIds).toEqual([mediaId]);
+        await cleanOldMedia(1, { recursive: true, pruneEmptyDirs: true });
+        await expect(fs.readFile(mediaPath, "utf8")).resolves.toBe("staged image bytes");
+        await expect(fs.access(ordinaryMediaPath)).rejects.toMatchObject({ code: "ENOENT" });
+        await ackDelivery(id, tmpDir());
+
+        await expect(fs.access(mediaPath)).rejects.toMatchObject({ code: "ENOENT" });
+      });
+    });
+
+    it("cleans staged media from an explicit queue state directory", async () => {
+      const previous = process.env.OPENCLAW_STATE_DIR;
+      process.env.OPENCLAW_STATE_DIR = path.join(tmpDir(), "ambient-state");
+      try {
+        const mediaId = "explicit-state-image.png";
+        const mediaPath = await writeManagedOutboundMedia(mediaId);
+        const id = await enqueueTextDelivery(
+          {
+            channel: "directchat",
+            to: "+1",
+            payloads: [{ text: "image" }],
+            cleanupMediaIds: [mediaId],
+          },
+          tmpDir(),
+        );
+
+        await ackDelivery(id, tmpDir());
+
+        await expect(fs.access(mediaPath)).rejects.toMatchObject({ code: "ENOENT" });
+      } finally {
+        if (previous === undefined) {
+          delete process.env.OPENCLAW_STATE_DIR;
+        } else {
+          process.env.OPENCLAW_STATE_DIR = previous;
+        }
+      }
+    });
+
+    it("reclaims unconfirmed media after an ambiguous enqueue handoff", async () => {
+      const mediaId = "ambiguous-orphan.png";
+      const mediaPath = await writeManagedOutboundMedia(mediaId);
+
+      scheduleAmbiguousDeliveryQueueMediaReconciliation({
+        mediaIds: [mediaId],
+        stateDir: tmpDir(),
+        delayMs: 0,
+      });
+
+      await vi.waitFor(async () => {
+        await expect(fs.access(mediaPath)).rejects.toMatchObject({ code: "ENOENT" });
+      });
+    });
+
+    it("treats already-removed managed media as reconciled", async () => {
+      await expect(
+        deleteDeliveryQueueMediaBuffer("already-removed.png", tmpDir()),
+      ).resolves.toBeUndefined();
+    });
+
+    it("preserves ambiguously handed-off media referenced by the queue", async () => {
+      const mediaId = "ambiguous-owned.png";
+      const mediaPath = await writeManagedOutboundMedia(mediaId);
+      const id = await enqueueTextDelivery(
+        {
+          channel: "directchat",
+          to: "+1",
+          payloads: [{ text: "image", mediaUrl: mediaPath }],
+        },
+        tmpDir(),
+      );
+
+      scheduleAmbiguousDeliveryQueueMediaReconciliation({
+        mediaIds: [mediaId],
+        stateDir: tmpDir(),
+        delayMs: 0,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      await expect(fs.readFile(mediaPath, "utf8")).resolves.toBe("staged image bytes");
+      expect(readQueuedEntry(tmpDir(), id).cleanupMediaIds).toEqual([mediaId]);
+      await ackDelivery(id, tmpDir());
+      await vi.waitFor(async () => {
+        await expect(fs.access(mediaPath)).rejects.toMatchObject({ code: "ENOENT" });
+      });
     });
   });
 
@@ -209,6 +349,23 @@ describe("delivery-queue storage", () => {
       await ackDelivery(id, tmpDir());
 
       expect(readStatus(id)).toBe("failed");
+    });
+
+    it("removes staged media when delivery becomes terminally failed", async () => {
+      await withStateDir(async () => {
+        const mediaId = "failed-image.png";
+        const mediaPath = await writeManagedOutboundMedia(mediaId);
+        const id = await enqueueTextDelivery({
+          channel: "workspace",
+          to: "#general",
+          payloads: [{ text: "image" }],
+          cleanupMediaIds: [mediaId],
+        });
+
+        await moveToFailed(id, tmpDir());
+
+        await expect(fs.access(mediaPath)).rejects.toMatchObject({ code: "ENOENT" });
+      });
     });
   });
 

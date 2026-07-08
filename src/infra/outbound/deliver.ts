@@ -645,6 +645,8 @@ type DeliverOutboundPayloadsCoreParams = {
   identity?: OutboundIdentity;
   deps?: OutboundSendDeps;
   mediaAccess?: OutboundMediaAccess;
+  /** Managed outbound media retained until the durable queue entry is acknowledged. */
+  cleanupMediaIds?: string[];
   gifPlayback?: boolean;
   forceDocument?: boolean;
   replyPayloadSendingHook?: QueuedReplyPayloadSendingHook;
@@ -679,6 +681,8 @@ export type DeliverOutboundPayloadsParams = DeliverOutboundPayloadsCoreParams & 
   queuePolicy?: OutboundDeliveryQueuePolicy;
   renderedBatchPlan?: QueuedRenderedMessageBatchPlan;
   onDeliveryIntent?: (intent: OutboundDeliveryIntent) => void;
+  /** Reject a not-yet-persisted managed-media intent after this timestamp. */
+  enqueueDeadlineMs?: number;
 };
 
 type MessageSentEvent = {
@@ -1271,6 +1275,14 @@ export async function deliverOutboundPayloadsInternal(
     ? createRenderedMessageBatchPlan(queuePayloads)
     : renderedBatchPlan;
 
+  if (
+    !params.skipQueue &&
+    typeof params.enqueueDeadlineMs === "number" &&
+    Date.now() >= params.enqueueDeadlineMs
+  ) {
+    throw new Error("managed media delivery enqueue deadline expired");
+  }
+
   // Write-ahead delivery queue: persist before sending, remove after success.
   const queueId = params.skipQueue
     ? null
@@ -1279,6 +1291,7 @@ export async function deliverOutboundPayloadsInternal(
         to,
         accountId: params.accountId,
         payloads: queuePayloads,
+        cleanupMediaIds: params.cleanupMediaIds,
         renderedBatchPlan: queueRenderedBatchPlan,
         threadId: params.threadId,
         replyToId: params.replyToId,

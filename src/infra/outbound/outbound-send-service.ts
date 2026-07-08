@@ -69,12 +69,22 @@ type PluginHandledResult = {
 
 type SendMessageParams = Parameters<typeof sendMessage>[0];
 
+type PreparedCoreMedia = {
+  payload: ReplyPayload;
+  mediaUrl?: string;
+  mediaUrls?: string[];
+  cleanupMediaIds?: string[];
+};
+
 async function sendCoreMessage(params: {
   ctx: OutboundSendContext;
   to: string;
   message: string;
   mediaUrl?: string;
   mediaUrls?: string[];
+  cleanupMediaIds?: string[];
+  onDurableQueueAccepted?: () => void;
+  onAmbiguousMediaHandoff?: () => void;
   buffer?: string;
   filename?: string;
   contentType?: string;
@@ -101,6 +111,9 @@ async function sendCoreMessage(params: {
     requesterSenderE164: params.ctx.requesterSenderE164,
     mediaUrl: params.mediaUrl || undefined,
     mediaUrls: params.mediaUrls,
+    cleanupMediaIds: params.cleanupMediaIds,
+    onDurableQueueAccepted: params.onDurableQueueAccepted,
+    onAmbiguousMediaHandoff: params.onAmbiguousMediaHandoff,
     buffer: params.buffer,
     filename: params.filename,
     contentType: params.contentType,
@@ -235,6 +248,10 @@ export async function executeSendAction(params: {
   payload?: ReplyPayload;
   mediaUrl?: string;
   mediaUrls?: string[];
+  cleanupMediaIds?: string[];
+  prepareCoreMedia?: (payload: ReplyPayload) => Promise<PreparedCoreMedia>;
+  onDurableQueueAccepted?: () => void;
+  onAmbiguousMediaHandoff?: () => void;
   buffer?: string;
   filename?: string;
   contentType?: string;
@@ -267,11 +284,13 @@ export async function executeSendAction(params: {
   });
   if (preparedPayload) {
     throwIfAborted(params.ctx.abortSignal);
+    const coreMedia = await params.prepareCoreMedia?.(preparedPayload);
     // Prepared plugin payloads still use core delivery so queueing, hooks, and mirrors stay uniform.
     const result = await sendCoreMessage({
       ...params,
+      ...coreMedia,
       queuePolicy,
-      payloads: [preparedPayload],
+      payloads: [coreMedia?.payload ?? preparedPayload],
     });
 
     return {
@@ -308,9 +327,12 @@ export async function executeSendAction(params: {
   }
 
   throwIfAborted(params.ctx.abortSignal);
+  const coreMedia = await params.prepareCoreMedia?.(defaultPayload);
   const result = await sendCoreMessage({
     ...params,
+    ...coreMedia,
     queuePolicy,
+    ...(coreMedia ? { payloads: [coreMedia.payload] } : {}),
   });
 
   return {

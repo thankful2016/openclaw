@@ -161,4 +161,25 @@ describe("deliverOutboundPayloads queue integration: mid-batch failure with send
     expect(entry.recoveryState).toBe("send_attempt_started");
     expect(entry.lastError).toContain("first payload send failed");
   });
+
+  it("rejects expired managed-media intents before durable enqueue", async () => {
+    process.env.OPENCLAW_STATE_DIR = tmpDir;
+    const sendMatrix = vi.fn();
+
+    await expect(
+      deliverOutboundPayloads({
+        cfg: {} as OpenClawConfig,
+        channel: "matrix",
+        to: "!room:example",
+        payloads: [{ text: "late image", mediaUrl: "/state/delivery-queue-media/image.png" }],
+        cleanupMediaIds: ["image.png"],
+        enqueueDeadlineMs: Date.now() - 1,
+        deps: { matrix: sendMatrix },
+        queuePolicy: "required",
+      }),
+    ).rejects.toThrow("enqueue deadline expired");
+
+    expect(sendMatrix).not.toHaveBeenCalled();
+    expect(await loadPendingDeliveries(tmpDir)).toHaveLength(0);
+  });
 });

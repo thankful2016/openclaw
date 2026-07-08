@@ -986,7 +986,7 @@ describe("handleTelegramAction", () => {
   });
 
   it("sends all attachment paths as sendMessage media", async () => {
-    await handleTelegramAction(
+    const result = await handleTelegramAction(
       {
         action: "sendMessage",
         to: "telegram:-100123:topic:879",
@@ -1018,6 +1018,10 @@ describe("handleTelegramAction", () => {
     const followUpOptions = requireRecord(followUpCall[2], "second attachment media options");
     expect(followUpOptions.token).toBe("tok");
     expect(followUpOptions.mediaUrl).toBe("/tmp/customer_support_resolution.png");
+    expect(result.details).toMatchObject({
+      ok: true,
+      mediaUrls: ["/tmp/customer_support_productivity.png", "/tmp/customer_support_resolution.png"],
+    });
   });
 
   it("sends a poll", async () => {

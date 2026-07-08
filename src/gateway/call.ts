@@ -117,6 +117,7 @@ export type GatewayTransportErrorKind = "closed" | "timeout";
 
 export class GatewayTransportError extends Error {
   readonly kind: GatewayTransportErrorKind;
+  readonly requestStarted: boolean;
   readonly connectionDetails: GatewayConnectionDetails;
   readonly code?: number;
   readonly reason?: string;
@@ -129,10 +130,12 @@ export class GatewayTransportError extends Error {
     code?: number;
     reason?: string;
     timeoutMs?: number;
+    requestStarted?: boolean;
   }) {
     super(params.message);
     this.name = "GatewayTransportError";
     this.kind = params.kind;
+    this.requestStarted = params.requestStarted === true;
     this.connectionDetails = params.connectionDetails;
     if (params.code !== undefined) {
       this.code = params.code;
@@ -824,6 +827,7 @@ function createGatewayCloseTransportError(params: {
   code: number;
   reason: string;
   connectionDetails: GatewayConnectionDetails;
+  requestStarted?: boolean;
 }): GatewayTransportError {
   const reasonText = normalizeOptionalString(params.reason) || "no close reason";
   return new GatewayTransportError({
@@ -831,6 +835,7 @@ function createGatewayCloseTransportError(params: {
     code: params.code,
     reason: reasonText,
     connectionDetails: params.connectionDetails,
+    requestStarted: params.requestStarted,
     message: formatGatewayCloseError(params.code, params.reason, params.connectionDetails),
   });
 }
@@ -838,18 +843,26 @@ function createGatewayCloseTransportError(params: {
 function createGatewayTimeoutTransportError(params: {
   timeoutMs: number;
   connectionDetails: GatewayConnectionDetails;
+  requestStarted?: boolean;
 }): GatewayTransportError {
   return new GatewayTransportError({
     kind: "timeout",
     timeoutMs: params.timeoutMs,
     connectionDetails: params.connectionDetails,
+    requestStarted: params.requestStarted,
     message: formatGatewayTimeoutError(params.timeoutMs, params.connectionDetails),
   });
 }
 
-function createGatewayRequestAbortError(method: string): Error {
-  const err = new Error(`gateway request aborted for ${method}`);
+function createGatewayRequestAbortError(
+  method: string,
+  requestStarted = false,
+): Error & { requestStarted: boolean } {
+  const err = new Error(`gateway request aborted for ${method}`) as Error & {
+    requestStarted: boolean;
+  };
   err.name = "AbortError";
+  err.requestStarted = requestStarted;
   return err;
 }
 
@@ -961,7 +974,7 @@ async function executeGatewayRequestWithScopes<T>(params: {
       ignoreClose = true;
       settled = true;
       cleanup();
-      const err = createGatewayRequestAbortError(opts.method);
+      const err = createGatewayRequestAbortError(opts.method, primaryRequestStarted);
       const activeClient = client;
       const stopAfterAbortHook = () => stopClientThenSettle(activeClient, err);
       if (!activeClient || !opts.onSignalAbort || !primaryRequestStarted) {
@@ -1039,6 +1052,7 @@ async function executeGatewayRequestWithScopes<T>(params: {
             code,
             reason,
             connectionDetails: params.connectionDetails,
+            requestStarted: primaryRequestStarted,
           }),
         );
       },
@@ -1061,6 +1075,7 @@ async function executeGatewayRequestWithScopes<T>(params: {
         createGatewayTimeoutTransportError({
           timeoutMs,
           connectionDetails: params.connectionDetails,
+          requestStarted: primaryRequestStarted,
         }),
       );
     }, safeTimerTimeoutMs);

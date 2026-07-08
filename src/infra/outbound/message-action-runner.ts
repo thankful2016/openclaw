@@ -1,5 +1,7 @@
 // Message-action runner normalizes tool params, resolves channel/target/media,
 // applies policies, and dispatches send/poll/plugin actions.
+import { createHash } from "node:crypto";
+import { MAX_DOCUMENT_BYTES } from "@openclaw/media-core/constants";
 import {
   normalizeOptionalLowercaseString,
   normalizeOptionalString,
@@ -33,9 +35,18 @@ import {
   normalizeMessagePresentation,
   type ReplyPayloadDelivery,
 } from "../../interactive/payload.js";
-import type { OutboundMediaAccess } from "../../media/load-options.js";
+import {
+  resolveChannelAccountMediaMaxMb,
+  resolveConfiguredMediaMaxBytes,
+} from "../../media/configured-max-bytes.js";
+import {
+  buildOutboundMediaLoadOptions,
+  type OutboundMediaAccess,
+} from "../../media/load-options.js";
+import { resolveLocalMediaPath } from "../../media/local-media-path.js";
 import { getAgentScopedMediaLocalRoots } from "../../media/local-roots.js";
 import { resolveAgentScopedOutboundMediaAccess } from "../../media/read-capability.js";
+import { loadWebMedia } from "../../media/web-media.js";
 import { extractToolPayload } from "../../plugin-sdk/tool-payload.js";
 import { hasPollCreationParams } from "../../poll-params.js";
 import { resolvePollMaxSelections } from "../../polls.js";
@@ -56,6 +67,10 @@ import {
   resolveMessageChannelSelection,
 } from "./channel-selection.js";
 import type { OutboundSendDeps } from "./deliver.js";
+import {
+  deleteDeliveryQueueMediaBuffer,
+  saveDeliveryQueueMediaBuffer,
+} from "./delivery-queue-media.js";
 import { shouldUseInternalSourceReplySink } from "./internal-source-reply.js";
 import { normalizeMessageActionInput } from "./message-action-normalization.js";
 import {
@@ -90,6 +105,35 @@ import { executePollAction, executeSendAction } from "./outbound-send-service.js
 import { ensureOutboundSessionEntry, resolveOutboundSessionRoute } from "./outbound-session.js";
 import { normalizeTargetForProvider } from "./target-normalization.js";
 import { resolveChannelTarget, type ResolvedMessagingTarget } from "./target-resolver.js";
+
+const MESSAGE_TOOL_QUEUED_MEDIA_RECEIPT_REGISTRY = Symbol.for(
+  "openclaw.message-tool.queued-media-receipt-registry.v1",
+);
+
+function attachQueuedMessageMediaReceipts(
+  error: unknown,
+  receipts: Array<{ mediaUrls: string[]; sha256: string }>,
+): void {
+  if (
+    receipts.length === 0 ||
+    (typeof error !== "object" && typeof error !== "function") ||
+    error === null
+  ) {
+    return;
+  }
+  const existing = Reflect.get(globalThis, MESSAGE_TOOL_QUEUED_MEDIA_RECEIPT_REGISTRY);
+  const registry =
+    existing instanceof WeakMap
+      ? (existing as WeakMap<object, Array<{ mediaUrls: string[]; sha256: string }>>)
+      : new WeakMap<object, Array<{ mediaUrls: string[]; sha256: string }>>();
+  if (!(existing instanceof WeakMap)) {
+    Reflect.set(globalThis, MESSAGE_TOOL_QUEUED_MEDIA_RECEIPT_REGISTRY, registry);
+  }
+  registry.set(
+    error,
+    receipts.map((receipt) => ({ ...receipt, mediaUrls: [...receipt.mediaUrls] })),
+  );
+}
 
 export type MessageActionRunnerGateway = {
   url?: string;
@@ -146,6 +190,8 @@ export type MessageActionRunResult =
       payload: unknown;
       toolResult?: AgentToolResult<unknown>;
       sendResult?: MessageSendResult;
+      mediaReceipts?: Array<{ mediaUrls: string[]; sha256: string }>;
+      queuedMediaReceipts?: Array<{ mediaUrls: string[]; sha256: string }>;
       dryRun: boolean;
     }
   | {
@@ -454,6 +500,7 @@ type ResolvedActionContext = {
   agentId?: string;
   resolvedTarget?: ResolvedMessagingTarget;
   abortSignal?: AbortSignal;
+  bufferOnlyInput?: boolean;
 };
 
 type SendPayloadParts = {
@@ -1024,6 +1071,191 @@ async function buildSendPayloadParts(params: {
   };
 }
 
+type LocalMediaSnapshot = {
+  source: string;
+  id: string;
+  path: string;
+  receipt: { mediaUrls: string[]; sha256: string };
+};
+
+async function captureLocalMediaForDelivery(params: {
+  sources: string[];
+  mediaAccess?: OutboundMediaAccess;
+  abortSignal?: AbortSignal;
+  maxBytes: number;
+  stagedMediaIds: string[];
+}): Promise<{
+  receipts: Array<{ mediaUrls: string[]; sha256: string }>;
+  snapshots: LocalMediaSnapshot[];
+}> {
+  const receipts: Array<{ mediaUrls: string[]; sha256: string }> = [];
+  const snapshots: LocalMediaSnapshot[] = [];
+  for (const source of params.sources) {
+    const trimmedSource = source.trim();
+    const isWorkspaceRelativePath =
+      Boolean(params.mediaAccess?.workspaceDir) &&
+      trimmedSource.length > 0 &&
+      !/^[a-z][a-z0-9+.-]*:/iu.test(trimmedSource);
+    if (!resolveLocalMediaPath(trimmedSource) && !isWorkspaceRelativePath) {
+      continue;
+    }
+    if (params.abortSignal?.aborted) {
+      break;
+    }
+    try {
+      const media = await loadWebMedia(
+        source,
+        buildOutboundMediaLoadOptions({
+          mediaAccess: params.mediaAccess,
+          maxBytes: params.maxBytes,
+          optimizeImages: false,
+          requestInit: params.abortSignal ? { signal: params.abortSignal } : undefined,
+        }),
+      );
+      const sha256 = createHash("sha256").update(media.buffer).digest("hex");
+      const saved = await saveDeliveryQueueMediaBuffer(
+        media.buffer,
+        media.contentType,
+        params.maxBytes,
+        media.fileName,
+        source,
+      );
+      params.stagedMediaIds.push(saved.id);
+      const receipt = { mediaUrls: [source], sha256 };
+      receipts.push(receipt);
+      snapshots.push({
+        source,
+        id: saved.id,
+        path: saved.path,
+        receipt,
+      });
+    } catch {
+      // Fall back to the original source; without a stable read there is no digest receipt.
+    }
+  }
+  return { receipts, snapshots };
+}
+
+function publishLocalMediaSnapshots(params: {
+  snapshots: LocalMediaSnapshot[];
+  payload: ReplyPayload;
+}): {
+  payload: ReplyPayload;
+  mediaUrls: string[];
+  replacements: Map<string, string>;
+  stagedMediaIds: string[];
+  selectedSnapshots: LocalMediaSnapshot[];
+} {
+  const payloadMediaUrls = params.payload.mediaUrls?.length
+    ? params.payload.mediaUrls
+    : params.payload.mediaUrl
+      ? [params.payload.mediaUrl]
+      : [];
+  const snapshotsBySource = new Map<string, LocalMediaSnapshot[]>();
+  for (const snapshot of params.snapshots) {
+    const entries = snapshotsBySource.get(snapshot.source) ?? [];
+    entries.push(snapshot);
+    snapshotsBySource.set(snapshot.source, entries);
+  }
+  const selectedSnapshots: LocalMediaSnapshot[] = [];
+  const replacements = new Map<string, string>();
+  const stagedMediaIds: string[] = [];
+  const mediaUrls = payloadMediaUrls.map((mediaUrl) => {
+    const snapshot = snapshotsBySource.get(mediaUrl)?.shift();
+    if (!snapshot) {
+      return mediaUrl;
+    }
+    selectedSnapshots.push(snapshot);
+    if (!replacements.has(snapshot.source)) {
+      replacements.set(snapshot.source, snapshot.path);
+    }
+    stagedMediaIds.push(snapshot.id);
+    snapshot.receipt.mediaUrls.push(snapshot.path);
+    return snapshot.path;
+  });
+  const mediaUrl = params.payload.mediaUrl
+    ? (replacements.get(params.payload.mediaUrl) ?? params.payload.mediaUrl)
+    : undefined;
+  return {
+    payload: {
+      ...params.payload,
+      ...(params.payload.mediaUrl !== undefined ? { mediaUrl } : {}),
+      ...(params.payload.mediaUrls !== undefined ? { mediaUrls } : {}),
+    },
+    mediaUrls,
+    replacements,
+    stagedMediaIds,
+    selectedSnapshots,
+  };
+}
+
+function rewriteMessageMediaSources(
+  params: Record<string, unknown>,
+  replacements: ReadonlyMap<string, string>,
+): void {
+  if (replacements.size === 0) {
+    return;
+  }
+  for (const key of ["media", "mediaUrl", "path", "filePath", "fileUrl", "image"] as const) {
+    const value = params[key];
+    if (typeof value === "string" && replacements.has(value)) {
+      params[key] = replacements.get(value);
+    }
+  }
+  if (Array.isArray(params.mediaUrls)) {
+    params.mediaUrls = params.mediaUrls.map((value) =>
+      typeof value === "string" ? (replacements.get(value) ?? value) : value,
+    );
+  }
+  if (Array.isArray(params.attachments)) {
+    params.attachments = params.attachments.map((attachment) => {
+      if (!attachment || typeof attachment !== "object" || Array.isArray(attachment)) {
+        return attachment;
+      }
+      const rewritten = { ...(attachment as Record<string, unknown>) };
+      for (const key of ["media", "mediaUrl", "path", "filePath", "fileUrl", "url"] as const) {
+        const value = rewritten[key];
+        if (typeof value === "string" && replacements.has(value)) {
+          rewritten[key] = replacements.get(value);
+        }
+      }
+      return rewritten;
+    });
+  }
+}
+
+function restorePublicMessageMediaSources<T>(
+  value: T,
+  replacements: ReadonlyMap<string, string>,
+  bufferMediaUrl?: string,
+): T {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    Array.isArray(value) ||
+    (replacements.size === 0 && !bufferMediaUrl)
+  ) {
+    return value;
+  }
+  const originalsByStagedPath = new Map(
+    [...replacements.entries()].map(([original, staged]) => [staged, original]),
+  );
+  const record = value as Record<string, unknown>;
+  const restored = { ...record };
+  if (typeof record.mediaUrl === "string") {
+    restored.mediaUrl =
+      bufferMediaUrl ?? originalsByStagedPath.get(record.mediaUrl) ?? record.mediaUrl;
+  }
+  if (Array.isArray(record.mediaUrls)) {
+    restored.mediaUrls = bufferMediaUrl
+      ? [bufferMediaUrl]
+      : record.mediaUrls.map((entry) =>
+          typeof entry === "string" ? (originalsByStagedPath.get(entry) ?? entry) : entry,
+        );
+  }
+  return restored as T;
+}
+
 async function handleSendAction(ctx: ResolvedActionContext): Promise<MessageActionRunResult> {
   const {
     cfg,
@@ -1040,6 +1272,8 @@ async function handleSendAction(ctx: ResolvedActionContext): Promise<MessageActi
   throwIfAborted(abortSignal);
   const action: ChannelMessageActionName = "send";
   const to = readStringParam(params, "to", { required: true });
+  const sourceBuffer = dryRun ? undefined : readStringParam(params, "buffer", { trim: false });
+  const bufferOnlyInput = ctx.bufferOnlyInput === true;
   let sendPayload = await buildSendPayloadParts({
     cfg,
     actionParams: params,
@@ -1106,91 +1340,210 @@ async function handleSendAction(ctx: ResolvedActionContext): Promise<MessageActi
     requesterSenderE164: input.requesterSenderE164,
   });
 
-  const gatewayPluginAction = await runGatewayPluginMessageActionOrNull({
-    cfg,
-    params,
-    channel,
-    action,
-    accountId,
-    dryRun,
-    gateway,
-    input,
-    agentId,
-    result: (payload) => ({
+  const confirmedMediaSources = sendPayload.mediaUrls ?? [];
+  const channelMediaMaxMb = resolveChannelAccountMediaMaxMb({ cfg, channel, accountId });
+  const mediaStagingMaxBytes =
+    typeof channelMediaMaxMb === "number" &&
+    Number.isFinite(channelMediaMaxMb) &&
+    channelMediaMaxMb > 0
+      ? Math.floor(channelMediaMaxMb * 1024 * 1024)
+      : (resolveConfiguredMediaMaxBytes(cfg) ?? MAX_DOCUMENT_BYTES);
+  const mediaReceipts: Array<{ mediaUrls: string[]; sha256: string }> = [];
+  const localMediaSnapshots: LocalMediaSnapshot[] = [];
+  const stagedMediaIds: string[] = [];
+  const queueOwnedMediaIds = new Set<string>();
+  const ambiguouslyRetainedMediaIds = new Set<string>();
+  let preparedCoreMediaIds: string[] = [];
+  let preparedCoreMediaReplacements = new Map<string, string>();
+  try {
+    if (!dryRun && confirmedMediaSources.length > 0) {
+      const captured = await captureLocalMediaForDelivery({
+        sources: confirmedMediaSources,
+        mediaAccess,
+        abortSignal,
+        maxBytes: mediaStagingMaxBytes,
+        stagedMediaIds,
+      });
+      localMediaSnapshots.push(...captured.snapshots);
+      mediaReceipts.push(...captured.receipts);
+    }
+    if (sourceBuffer && localMediaSnapshots.length === 0) {
+      const dataUrlMatch = /^data:[^;,]+;base64,(.*)$/isu.exec(sourceBuffer.trim());
+      const normalizedBase64 = dataUrlMatch?.[1] ?? sourceBuffer;
+      const buffer = Buffer.from(normalizedBase64, "base64");
+      const source = bufferOnlyInput
+        ? "buffer://message-send/attachment"
+        : (confirmedMediaSources[0] ?? "buffer://message-send/attachment");
+      mediaReceipts.push({
+        mediaUrls: [source],
+        sha256: createHash("sha256").update(buffer).digest("hex"),
+      });
+    }
+    if (bufferOnlyInput && mediaReceipts.length === 1) {
+      const bufferMediaUrl = "buffer://message-send/attachment";
+      if (!mediaReceipts[0].mediaUrls.includes(bufferMediaUrl)) {
+        mediaReceipts[0].mediaUrls.unshift(bufferMediaUrl);
+      }
+    }
+    throwIfAborted(abortSignal);
+
+    const gatewayPluginAction = await runGatewayPluginMessageActionOrNull({
+      cfg,
+      params,
+      channel,
+      action,
+      accountId,
+      dryRun,
+      gateway,
+      input,
+      agentId,
+      result: (payload) => ({
+        kind: "send",
+        channel,
+        action,
+        to,
+        handledBy: "plugin",
+        payload,
+        ...(mediaReceipts.length > 0 ? { mediaReceipts } : {}),
+        dryRun,
+      }),
+    });
+    if (gatewayPluginAction) {
+      return gatewayPluginAction;
+    }
+
+    const send = await executeSendAction({
+      ctx: {
+        cfg,
+        channel,
+        params,
+        agentId,
+        sessionKey: input.sessionKey,
+        requesterAccountId: input.requesterAccountId ?? undefined,
+        requesterSenderId: input.requesterSenderId ?? undefined,
+        requesterSenderName: input.requesterSenderName ?? undefined,
+        requesterSenderUsername: input.requesterSenderUsername ?? undefined,
+        requesterSenderE164: input.requesterSenderE164 ?? undefined,
+        senderIsOwner: input.senderIsOwner,
+        mediaAccess,
+        accountId: accountId ?? undefined,
+        sessionId: input.sessionId,
+        inboundEventKind: input.inboundEventKind,
+        gateway,
+        toolContext: input.toolContext,
+        deps: input.deps,
+        dryRun,
+        mirror:
+          outboundRoute && !dryRun
+            ? {
+                sessionKey: outboundRoute.sessionKey,
+                agentId,
+                text: sendPayload.message,
+                mediaUrls: sendPayload.mediaUrls,
+                idempotencyKey: normalizeOptionalString(params.idempotencyKey) ?? undefined,
+              }
+            : undefined,
+        abortSignal,
+        silent: sendPayload.silent ?? undefined,
+      },
+      to,
+      message: sendPayload.message,
+      payload: sendPayload.payload,
+      mediaUrl: sendPayload.mediaUrl,
+      mediaUrls: sendPayload.mediaUrls,
+      prepareCoreMedia:
+        localMediaSnapshots.length > 0
+          ? async (payload) => {
+              const staged = await publishLocalMediaSnapshots({
+                snapshots: localMediaSnapshots,
+                payload,
+              });
+              preparedCoreMediaIds = staged.stagedMediaIds;
+              preparedCoreMediaReplacements = staged.replacements;
+              const selectedReceipts = new Set(
+                staged.selectedSnapshots.map((snapshot) => snapshot.receipt),
+              );
+              const capturedReceipts = new Set(
+                localMediaSnapshots.map((snapshot) => snapshot.receipt),
+              );
+              const retainedReceipts = mediaReceipts.filter(
+                (receipt) => !capturedReceipts.has(receipt) || selectedReceipts.has(receipt),
+              );
+              mediaReceipts.splice(0, mediaReceipts.length, ...retainedReceipts);
+              const stagedPayload = staged.payload;
+              sendPayload = updateSendPayloadPartsFromReplyPayload(sendPayload, stagedPayload);
+              applySendPayloadPartsToActionParams(params, sendPayload);
+              rewriteMessageMediaSources(params, staged.replacements);
+              return {
+                payload: stagedPayload,
+                mediaUrl: stagedPayload.mediaUrl,
+                mediaUrls: stagedPayload.mediaUrls,
+                cleanupMediaIds: staged.stagedMediaIds,
+              };
+            }
+          : undefined,
+      onDurableQueueAccepted: () => {
+        for (const id of preparedCoreMediaIds) {
+          queueOwnedMediaIds.add(id);
+        }
+      },
+      onAmbiguousMediaHandoff: () => {
+        for (const id of preparedCoreMediaIds) {
+          ambiguouslyRetainedMediaIds.add(id);
+        }
+      },
+      buffer: readStringParam(params, "buffer", { trim: false }) ?? undefined,
+      filename: readStringParam(params, "filename") ?? undefined,
+      contentType: readStringParam(params, "contentType") ?? undefined,
+      asVoice: sendPayload.asVoice,
+      gifPlayback: sendPayload.gifPlayback,
+      forceDocument: sendPayload.forceDocument,
+      bestEffort: sendPayload.bestEffort,
+      replyToId: resolvedReplyToId ?? undefined,
+      threadId: resolvedThreadId ?? undefined,
+    });
+    const queueOwnsFailedDelivery =
+      queueOwnedMediaIds.size > 0 &&
+      (send.sendResult?.deliveryStatus === "failed" ||
+        send.sendResult?.deliveryStatus === "partial_failed");
+    const publicSendResult = restorePublicMessageMediaSources(
+      send.sendResult,
+      preparedCoreMediaReplacements,
+      bufferOnlyInput ? "buffer://message-send/attachment" : undefined,
+    );
+    const publicPayload =
+      send.payload === send.sendResult
+        ? publicSendResult
+        : restorePublicMessageMediaSources(
+            send.payload,
+            preparedCoreMediaReplacements,
+            bufferOnlyInput ? "buffer://message-send/attachment" : undefined,
+          );
+    return {
       kind: "send",
       channel,
       action,
       to,
-      handledBy: "plugin",
-      payload,
+      handledBy: send.handledBy,
+      payload: publicPayload,
+      toolResult: send.toolResult,
+      sendResult: publicSendResult,
+      ...(mediaReceipts.length > 0 ? { mediaReceipts } : {}),
+      ...(queueOwnsFailedDelivery ? { queuedMediaReceipts: mediaReceipts } : {}),
       dryRun,
-    }),
-  });
-  if (gatewayPluginAction) {
-    return gatewayPluginAction;
+    };
+  } catch (error) {
+    if (queueOwnedMediaIds.size > 0) {
+      attachQueuedMessageMediaReceipts(error, mediaReceipts);
+    }
+    throw error;
+  } finally {
+    await Promise.allSettled(
+      stagedMediaIds
+        .filter((id) => !queueOwnedMediaIds.has(id) && !ambiguouslyRetainedMediaIds.has(id))
+        .map((id) => deleteDeliveryQueueMediaBuffer(id)),
+    );
   }
-
-  const send = await executeSendAction({
-    ctx: {
-      cfg,
-      channel,
-      params,
-      agentId,
-      sessionKey: input.sessionKey,
-      requesterAccountId: input.requesterAccountId ?? undefined,
-      requesterSenderId: input.requesterSenderId ?? undefined,
-      requesterSenderName: input.requesterSenderName ?? undefined,
-      requesterSenderUsername: input.requesterSenderUsername ?? undefined,
-      requesterSenderE164: input.requesterSenderE164 ?? undefined,
-      senderIsOwner: input.senderIsOwner,
-      mediaAccess,
-      accountId: accountId ?? undefined,
-      sessionId: input.sessionId,
-      inboundEventKind: input.inboundEventKind,
-      gateway,
-      toolContext: input.toolContext,
-      deps: input.deps,
-      dryRun,
-      mirror:
-        outboundRoute && !dryRun
-          ? {
-              sessionKey: outboundRoute.sessionKey,
-              agentId,
-              text: sendPayload.message,
-              mediaUrls: sendPayload.mediaUrls,
-              idempotencyKey: normalizeOptionalString(params.idempotencyKey) ?? undefined,
-            }
-          : undefined,
-      abortSignal,
-      silent: sendPayload.silent ?? undefined,
-    },
-    to,
-    message: sendPayload.message,
-    payload: sendPayload.payload,
-    mediaUrl: sendPayload.mediaUrl,
-    mediaUrls: sendPayload.mediaUrls,
-    buffer: readStringParam(params, "buffer", { trim: false }) ?? undefined,
-    filename: readStringParam(params, "filename") ?? undefined,
-    contentType: readStringParam(params, "contentType") ?? undefined,
-    asVoice: sendPayload.asVoice,
-    gifPlayback: sendPayload.gifPlayback,
-    forceDocument: sendPayload.forceDocument,
-    bestEffort: sendPayload.bestEffort,
-    replyToId: resolvedReplyToId ?? undefined,
-    threadId: resolvedThreadId ?? undefined,
-  });
-
-  return {
-    kind: "send",
-    channel,
-    action,
-    to,
-    handledBy: send.handledBy,
-    payload: send.payload,
-    toolResult: send.toolResult,
-    sendResult: send.sendResult,
-    dryRun,
-  };
 }
 
 async function handlePollAction(ctx: ResolvedActionContext): Promise<MessageActionRunResult> {
@@ -1455,6 +1808,12 @@ export async function runMessageAction(
     senderIsOwner: input.senderIsOwner,
   });
   const structuredAttachmentMode = action === "send" ? "all" : "selected";
+  const bufferOnlyInput =
+    action === "send" &&
+    Boolean(readStringParam(params, "buffer", { trim: false })) &&
+    collectActionMediaSourceHints(params, extraActionMediaSourceParamKeys, {
+      structuredAttachments: structuredAttachmentMode,
+    }).length === 0;
 
   await normalizeSandboxMediaParams({
     args: params,
@@ -1543,6 +1902,7 @@ export async function runMessageAction(
       agentId: resolvedAgentId,
       resolvedTarget,
       abortSignal: input.abortSignal,
+      bufferOnlyInput,
     });
   }
 

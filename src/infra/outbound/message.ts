@@ -16,6 +16,7 @@ import {
   type OutboundDeliveryQueuePolicy,
   type OutboundSendDeps,
 } from "./deliver.js";
+import { releaseDeliveryQueueMediaLease } from "./delivery-queue-media.js";
 import {
   resolveOutboundMessageGatewayOptions,
   type OutboundMessageGatewayOptionsInput,
@@ -69,6 +70,9 @@ type MessageSendParams = {
   channel?: string;
   mediaUrl?: string;
   mediaUrls?: string[];
+  cleanupMediaIds?: string[];
+  onDurableQueueAccepted?: () => void;
+  onAmbiguousMediaHandoff?: () => void;
   buffer?: string;
   filename?: string;
   contentType?: string;
@@ -100,7 +104,8 @@ export type MessageSendResult = {
   mediaUrl: string | null;
   mediaUrls?: string[];
   result?: OutboundDeliveryResult | { messageId: string };
-  deliveryStatus?: "suppressed";
+  deliveryStatus?: "suppressed" | "partial_failed" | "failed";
+  sentBeforeError?: true;
   dryRun?: boolean;
 };
 
@@ -268,6 +273,8 @@ async function callMessageGateway<T>(params: {
   gateway?: MessageGatewayOptions;
   method: string;
   params: Record<string, unknown>;
+  onAccepted?: (payload: unknown) => void;
+  expectFinal?: boolean;
 }): Promise<T> {
   const { callGatewayLeastPrivilege } = await loadMessageGatewayRuntime();
   const gateway = resolveGatewayOptions(params.gateway);
@@ -280,7 +287,25 @@ async function callMessageGateway<T>(params: {
     clientName: gateway.clientName,
     clientDisplayName: gateway.clientDisplayName,
     mode: gateway.mode,
+    onAccepted: params.onAccepted,
+    expectFinal: params.expectFinal ?? Boolean(params.onAccepted),
   });
+}
+
+function isGatewayRequestStartedError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.name === "GatewayTransportError" || error.name === "AbortError") &&
+    (error as Error & { requestStarted?: boolean }).requestStarted === true
+  );
+}
+
+function isRetryableGatewayRequestError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    error.name === "GatewayClientRequestError" &&
+    (error as Error & { retryable?: boolean }).retryable === true
+  );
 }
 
 async function resolveMessageConfig(cfg?: OpenClawConfig): Promise<OpenClawConfig> {
@@ -392,6 +417,8 @@ export async function sendMessage(params: MessageSendParams): Promise<MessageSen
       signal: params.abortSignal,
       silent: params.silent,
       mediaAccess: params.mediaAccess,
+      cleanupMediaIds: params.cleanupMediaIds,
+      onDeliveryIntent: () => params.onDurableQueueAccepted?.(),
       formatting: params.parseMode ? { parseMode: params.parseMode } : undefined,
       mirror: params.mirror
         ? {
@@ -415,34 +442,58 @@ export async function sendMessage(params: MessageSendParams): Promise<MessageSen
       mediaUrls: mirrorMediaUrls.length ? mirrorMediaUrls : undefined,
       result: results.at(-1),
       ...(send.status === "suppressed" ? { deliveryStatus: "suppressed" as const } : {}),
+      ...(send.status === "failed" ? { deliveryStatus: "failed" as const } : {}),
+      ...(send.status === "partial_failed"
+        ? { deliveryStatus: "partial_failed" as const, sentBeforeError: true as const }
+        : {}),
     };
   }
 
-  const result = await callMessageGateway<{ messageId: string }>({
-    gateway: params.gateway,
-    method: "send",
-    params: {
-      to: params.to,
-      message: params.content,
-      mediaUrl,
-      mediaUrls: mirrorMediaUrls.length ? mirrorMediaUrls : mediaUrls,
-      buffer: shouldForwardBuffer ? params.buffer : undefined,
-      filename: shouldForwardBuffer ? params.filename : undefined,
-      contentType: shouldForwardBuffer ? params.contentType : undefined,
-      asVoice: params.asVoice,
-      gifPlayback: params.gifPlayback,
-      accountId: params.accountId,
-      agentId: params.agentId,
-      channel,
-      replyToId: params.replyToId,
-      threadId: params.threadId != null ? String(params.threadId) : undefined,
-      forceDocument: params.forceDocument,
-      silent: params.silent,
-      parseMode: params.parseMode,
-      sessionKey: params.mirror?.sessionKey,
-      idempotencyKey: await resolveGatewayIdempotencyKey(params.idempotencyKey),
-    },
-  });
+  let result: { messageId: string };
+  try {
+    result = await callMessageGateway<{ messageId: string }>({
+      gateway: params.gateway,
+      method: "send",
+      params: {
+        to: params.to,
+        message: params.content,
+        mediaUrl,
+        mediaUrls: mirrorMediaUrls.length ? mirrorMediaUrls : mediaUrls,
+        buffer: shouldForwardBuffer ? params.buffer : undefined,
+        filename: shouldForwardBuffer ? params.filename : undefined,
+        contentType: shouldForwardBuffer ? params.contentType : undefined,
+        asVoice: params.asVoice,
+        gifPlayback: params.gifPlayback,
+        accountId: params.accountId,
+        agentId: params.agentId,
+        channel,
+        replyToId: params.replyToId,
+        threadId: params.threadId != null ? String(params.threadId) : undefined,
+        forceDocument: params.forceDocument,
+        silent: params.silent,
+        parseMode: params.parseMode,
+        sessionKey: params.mirror?.sessionKey,
+        idempotencyKey: await resolveGatewayIdempotencyKey(params.idempotencyKey),
+      },
+    });
+  } catch (error) {
+    if (params.cleanupMediaIds?.length && isRetryableGatewayRequestError(error)) {
+      params.onDurableQueueAccepted?.();
+    } else if (params.cleanupMediaIds?.length && isGatewayRequestStartedError(error)) {
+      params.onAmbiguousMediaHandoff?.();
+      void import("./delivery-queue-storage.js")
+        .then(({ scheduleAmbiguousDeliveryQueueMediaReconciliation }) => {
+          scheduleAmbiguousDeliveryQueueMediaReconciliation({
+            mediaIds: params.cleanupMediaIds ?? [],
+          });
+        })
+        .catch(() => undefined);
+    }
+    throw error;
+  }
+  for (const mediaId of params.cleanupMediaIds ?? []) {
+    releaseDeliveryQueueMediaLease(mediaId);
+  }
 
   return {
     channel,

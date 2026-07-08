@@ -23,6 +23,10 @@ import {
   runOutboundDeliveryCommitHooks,
 } from "./delivery-commit-hooks.js";
 import {
+  reconcileDeliveryQueueMedia,
+  resolveDeliveryQueueMediaIdFromPath,
+} from "./delivery-queue-media.js";
+import {
   ackDelivery,
   failDelivery,
   loadPendingDelivery,
@@ -128,6 +132,7 @@ function buildRecoveryDeliverParams(entry: QueuedDelivery, cfg: OpenClawConfig, 
     to: entry.to,
     accountId: entry.accountId,
     payloads: entry.payloads,
+    cleanupMediaIds: entry.cleanupMediaIds,
     renderedBatchPlan: entry.renderedBatchPlan,
     threadId: entry.threadId,
     replyToId: entry.replyToId,
@@ -581,6 +586,23 @@ export async function recoverPendingDeliveries(opts: {
   maxRecoveryMs?: number;
 }): Promise<RecoverySummary> {
   const pending = await loadPendingDeliveries(opts.stateDir);
+  await reconcileDeliveryQueueMedia({
+    referencedIds: new Set(
+      pending.flatMap((entry) => [
+        ...(entry.cleanupMediaIds ?? []),
+        ...entry.payloads.flatMap((payload) =>
+          [payload.mediaUrl, ...(payload.mediaUrls ?? [])]
+            .map((source) =>
+              typeof source === "string"
+                ? resolveDeliveryQueueMediaIdFromPath(source, opts.stateDir)
+                : undefined,
+            )
+            .filter((id): id is string => Boolean(id)),
+        ),
+      ]),
+    ),
+    stateDir: opts.stateDir,
+  });
   if (pending.length === 0) {
     return createEmptyRecoverySummary();
   }

@@ -1,6 +1,7 @@
 // Covers outbound send service plugin/core routing, media access scoping,
 // transcript mirroring, and poll fallback.
 import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ReplyPayload } from "../../auto-reply/reply-payload.js";
 import type { ChannelPlugin } from "../../channels/plugins/types.public.js";
 import { setActivePluginRegistry } from "../../plugins/runtime.js";
 import {
@@ -750,6 +751,63 @@ describe("executeSendAction", () => {
     const [payload] = requireArray(sendArgs.payloads, "send payloads");
     expectFields(requireRecord(payload, "prepared payload"), {
       channelData: { prepared: true },
+    });
+  });
+
+  it("prepares managed queue media only after a declined plugin action falls through", async () => {
+    const plugin: ChannelPlugin = {
+      ...createChannelTestPluginBase({ id: "managed-media" }),
+      actions: {
+        describeMessageTool: () => ({ actions: ["send"] }),
+        prepareSendPayload: () => null,
+        handleAction: async () => ({ content: [], details: { ok: true } }),
+      },
+      outbound: { deliveryMode: "direct" },
+    };
+    setActivePluginRegistry(
+      createTestRegistry([{ pluginId: "managed-media", plugin, source: "test" }]),
+    );
+    mocks.sendMessage.mockResolvedValue({
+      channel: "managed-media",
+      to: "channel:123",
+      via: "direct",
+      mediaUrl: "/state/delivery-queue-media/image.png",
+    });
+    mocks.dispatchChannelMessageAction.mockResolvedValue(null);
+    const onDurableQueueAccepted = vi.fn();
+    const prepareCoreMedia = vi.fn(async (payload: ReplyPayload) => ({
+      payload: {
+        ...payload,
+        mediaUrl: "/state/delivery-queue-media/image.png",
+        mediaUrls: ["/state/delivery-queue-media/image.png"],
+      },
+      mediaUrl: "/state/delivery-queue-media/image.png",
+      mediaUrls: ["/state/delivery-queue-media/image.png"],
+      cleanupMediaIds: ["image.png"],
+    }));
+
+    await executeSendAction({
+      ctx: {
+        cfg: {},
+        channel: "managed-media",
+        params: { to: "channel:123", message: "image" },
+        dryRun: false,
+      },
+      to: "channel:123",
+      message: "image",
+      mediaUrl: "/workspace/image.png",
+      prepareCoreMedia,
+      onDurableQueueAccepted,
+    });
+
+    expect(mocks.dispatchChannelMessageAction).toHaveBeenCalledTimes(1);
+    expect(prepareCoreMedia).toHaveBeenCalledWith(
+      expect.objectContaining({ mediaUrl: "/workspace/image.png" }),
+    );
+    expectSingleCallFields(mocks.sendMessage, {
+      mediaUrl: "/state/delivery-queue-media/image.png",
+      cleanupMediaIds: ["image.png"],
+      onDurableQueueAccepted,
     });
   });
 

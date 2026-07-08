@@ -24,6 +24,7 @@ describe("isVolatileBackupPath", () => {
     [`${stateDir}/tmp/pending.tmp`, true],
     [`${stateDir}/delivery-queue/pending.tmp`, true],
     [`${stateDir}/session-delivery-queue/pending.tmp`, true],
+    [`${stateDir}/delivery-queue-media/generated-image.png`, true],
 
     // non-volatile: session config, not jsonl/log
     [`${stateDir}/sessions/s-abc/meta.json`, false],

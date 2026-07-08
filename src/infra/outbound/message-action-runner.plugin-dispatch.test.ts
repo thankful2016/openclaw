@@ -978,7 +978,7 @@ describe("runMessageAction plugin dispatch", () => {
         messageId: "gw-send-buffer",
       });
 
-      await runMessageAction({
+      const result = await runMessageAction({
         cfg: {
           channels: {
             gatewaychat: {
@@ -1019,6 +1019,20 @@ describe("runMessageAction plugin dispatch", () => {
         "gateway message params",
       );
       expect(mocks.executeSendAction).not.toHaveBeenCalled();
+      expect(result.payload).toEqual({ ok: true, messageId: "gw-send-buffer" });
+      expect(result).toMatchObject({
+        kind: "send",
+        payload: {
+          ok: true,
+          messageId: "gw-send-buffer",
+        },
+        mediaReceipts: [
+          {
+            mediaUrls: ["buffer://message-send/attachment"],
+            sha256: "4d37ca8564ccd7178e219eeb316da49c6ae7942ba96f28f1bc049816b8ead880",
+          },
+        ],
+      });
     });
 
     it("preserves buffer-only send bytes for gateway delivery-mode channels", async () => {

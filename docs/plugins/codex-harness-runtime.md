@@ -253,9 +253,13 @@ settings such as `agents.defaults.imageGenerationModel`, `videoGenerationModel`,
 
 Text, images, video, music, TTS, approvals, and messaging-tool output continue
 through the normal OpenClaw delivery path. Media generation does not require the legacy runtime.
-When Codex emits a native image-generation item with a `savedPath`, OpenClaw
-forwards that exact file through the normal reply-media path even if the Codex
-turn has no assistant text.
+When Codex emits a native image-generation item, OpenClaw copies the returned
+image bytes into runtime-managed media and sends that copy through the normal
+reply-media path even if the Codex turn has no assistant text. When a local
+app-server started over stdio emits only `savedPath`, OpenClaw validates that the
+file is inside Codex's generated-images directory, enforces the configured media
+limit, and copies it into runtime-managed media. WebSocket app-server paths are
+never treated as local files, including loopback WebSocket connections.
 
 ## Related
 

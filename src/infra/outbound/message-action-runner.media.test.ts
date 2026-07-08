@@ -1,8 +1,10 @@
 // Covers message-action media hydration, sandbox path normalization,
 // attachments, and channel/plugin media source aliases.
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { MAX_DOCUMENT_BYTES } from "@openclaw/media-core/constants";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { jsonResult } from "../../agents/tools/common.js";
@@ -258,29 +260,40 @@ describe("runMessageAction media behavior", () => {
         message,
         mediaUrl,
         mediaUrls,
+        prepareCoreMedia,
       }: {
         ctx: { channel: string; dryRun: boolean };
         to: string;
         message: string;
         mediaUrl?: string;
         mediaUrls?: string[];
-      }) => ({
-        handledBy: "core" as const,
-        payload: {
-          channel: ctx.channel,
-          to,
-          message,
-          mediaUrl,
-          mediaUrls,
-          dryRun: ctx.dryRun,
-        },
-        sendResult: {
-          channel: ctx.channel,
-          messageId: "msg-test",
-          ...(mediaUrl ? { mediaUrl } : {}),
-          ...(mediaUrls ? { mediaUrls } : {}),
-        },
-      }),
+        prepareCoreMedia?: (payload: {
+          text: string;
+          mediaUrl?: string;
+          mediaUrls?: string[];
+        }) => Promise<{ mediaUrl?: string; mediaUrls?: string[] }>;
+      }) => {
+        const prepared = await prepareCoreMedia?.({ text: message, mediaUrl, mediaUrls });
+        const effectiveMediaUrl = prepared?.mediaUrl ?? mediaUrl;
+        const effectiveMediaUrls = prepared?.mediaUrls ?? mediaUrls;
+        return {
+          handledBy: "core" as const,
+          payload: {
+            channel: ctx.channel,
+            to,
+            message,
+            mediaUrl: effectiveMediaUrl,
+            mediaUrls: effectiveMediaUrls,
+            dryRun: ctx.dryRun,
+          },
+          sendResult: {
+            channel: ctx.channel,
+            messageId: "msg-test",
+            ...(effectiveMediaUrl ? { mediaUrl: effectiveMediaUrl } : {}),
+            ...(effectiveMediaUrls ? { mediaUrls: effectiveMediaUrls } : {}),
+          },
+        };
+      },
     );
     channelResolutionMocks.executePollAction.mockReset();
     channelResolutionMocks.executePollAction.mockImplementation(async () => {
@@ -327,6 +340,44 @@ describe("runMessageAction media behavior", () => {
         },
       ]),
     );
+    let dispatchedText: string | undefined;
+    channelResolutionMocks.executeSendAction.mockImplementationOnce(
+      async ({
+        ctx,
+        to,
+        message,
+        mediaUrl,
+        mediaUrls,
+        prepareCoreMedia,
+      }: {
+        ctx: { channel: string; dryRun: boolean };
+        to: string;
+        message: string;
+        mediaUrl?: string;
+        mediaUrls?: string[];
+        prepareCoreMedia?: (payload: {
+          text: string;
+          mediaUrl?: string;
+          mediaUrls?: string[];
+        }) => Promise<{ mediaUrl?: string; mediaUrls?: string[] }>;
+      }) => {
+        const prepared = await prepareCoreMedia?.({ text: message, mediaUrl, mediaUrls });
+        const effectiveMediaUrl = prepared?.mediaUrl ?? mediaUrl;
+        const effectiveMediaUrls = prepared?.mediaUrls ?? mediaUrls;
+        dispatchedText = await fs.readFile(effectiveMediaUrl ?? "", "utf8");
+        const sendResult = {
+          channel: ctx.channel,
+          messageId: "msg-test",
+          ...(effectiveMediaUrl ? { mediaUrl: effectiveMediaUrl } : {}),
+          ...(effectiveMediaUrls ? { mediaUrls: effectiveMediaUrls } : {}),
+        };
+        return {
+          handledBy: "core" as const,
+          payload: sendResult,
+          sendResult,
+        };
+      },
+    );
 
     await withTempOpenClawStateDir(async () => {
       const result = await runMessageAction({
@@ -345,17 +396,477 @@ describe("runMessageAction media behavior", () => {
       if (result.kind !== "send") {
         throw new Error("expected send result");
       }
-      expect(result.sendResult?.mediaUrl).toBeTypeOf("string");
-      await expect(fs.readFile(String(result.sendResult?.mediaUrl), "utf8")).resolves.toBe(
-        "artifact bytes",
+      expect(result.sendResult?.mediaUrl).toBe("buffer://message-send/attachment");
+      expect(dispatchedText).toBe("artifact bytes");
+      expect(result.mediaReceipts).toHaveLength(1);
+      expect(result.mediaReceipts?.[0]?.mediaUrls).toContain("buffer://message-send/attachment");
+      expect(result.mediaReceipts?.[0]?.sha256).toBe(
+        "4659fc0570122b0e0aa14f4ff7c261b1fe51795a01ba79963f462ebf40d7520d",
       );
+      expect(requireLoadWebMediaOptions().optimizeImages).toBe(false);
 
       const sendArgs = firstMockArg(channelResolutionMocks.executeSendAction, "executeSendAction");
       const sendCtx = requireRecord(sendArgs.ctx);
       const sendParams = requireRecord(sendCtx.params);
       expect(sendParams.buffer).toBeUndefined();
-      expect(sendArgs.mediaUrl).toBe(result.sendResult?.mediaUrl);
-      expect(sendArgs.mediaUrls).toEqual([result.sendResult?.mediaUrl]);
+      expect(sendArgs.prepareCoreMedia).toBeTypeOf("function");
+      expect(sendParams.mediaUrl).not.toBe(result.sendResult?.mediaUrl);
+      expect(sendParams.mediaUrls).toEqual([sendParams.mediaUrl]);
+    });
+  });
+
+  it("records content identity for workspace-relative media paths", async () => {
+    setActivePluginRegistry(
+      createTestRegistry([
+        {
+          pluginId: "workspace",
+          source: "test",
+          plugin: workspacePlugin,
+        },
+      ]),
+    );
+
+    await withTempOpenClawStateDir(async (workspaceDir) => {
+      await fs.writeFile(path.join(workspaceDir, "out.png"), onePixelPng);
+      const result = await runMessageAction({
+        cfg: {
+          ...workspaceConfig,
+          agents: { defaults: { workspace: workspaceDir } },
+        },
+        action: "send",
+        agentId: "main",
+        params: {
+          channel: "workspace",
+          target: "12345678",
+          media: "./out.png",
+        },
+      });
+
+      expect(result.kind).toBe("send");
+      if (result.kind !== "send") {
+        throw new Error("expected send result");
+      }
+      expect(result.sendResult?.mediaUrl).toBe("./out.png");
+      expect(result.mediaReceipts).toEqual([
+        {
+          mediaUrls: ["./out.png", expect.stringContaining("delivery-queue-media")],
+          sha256: createHash("sha256").update(onePixelPng).digest("hex"),
+        },
+      ]);
+      expect(requireLoadWebMediaOptions().workspaceDir).toBe(workspaceDir);
+    });
+  });
+
+  it("retains staged local media when delivery fails for durable retry", async () => {
+    setActivePluginRegistry(
+      createTestRegistry([
+        {
+          pluginId: "workspace",
+          source: "test",
+          plugin: workspacePlugin,
+        },
+      ]),
+    );
+    let stagedPath: string | undefined;
+    channelResolutionMocks.executeSendAction.mockImplementationOnce(
+      async ({
+        mediaUrl,
+        prepareCoreMedia,
+        onDurableQueueAccepted,
+      }: {
+        mediaUrl?: string;
+        prepareCoreMedia?: (payload: { text: string; mediaUrl?: string }) => Promise<{
+          mediaUrl?: string;
+        }>;
+        onDurableQueueAccepted?: () => void;
+      }) => {
+        const prepared = await prepareCoreMedia?.({ text: "", mediaUrl });
+        stagedPath = prepared?.mediaUrl ?? mediaUrl;
+        await expect(fs.readFile(stagedPath ?? "")).resolves.toEqual(onePixelPng);
+        onDurableQueueAccepted?.();
+        throw new Error("simulated delivery failure");
+      },
+    );
+
+    await withTempOpenClawStateDir(async (workspaceDir) => {
+      await fs.writeFile(path.join(workspaceDir, "failure.png"), onePixelPng);
+      let deliveryError: unknown;
+      try {
+        await runMessageAction({
+          cfg: {
+            ...workspaceConfig,
+            agents: { defaults: { workspace: workspaceDir } },
+          },
+          action: "send",
+          agentId: "main",
+          params: {
+            channel: "workspace",
+            target: "12345678",
+            media: "./failure.png",
+          },
+        });
+      } catch (error) {
+        deliveryError = error;
+      }
+
+      expect(deliveryError).toBeInstanceOf(Error);
+      expect((deliveryError as Error).message).toBe("simulated delivery failure");
+      expect(stagedPath).toBeTypeOf("string");
+      await expect(fs.readFile(stagedPath ?? "")).resolves.toEqual(onePixelPng);
+      const registry = Reflect.get(
+        globalThis,
+        Symbol.for("openclaw.message-tool.queued-media-receipt-registry.v1"),
+      ) as WeakMap<object, Array<{ mediaUrls: string[]; sha256: string }>>;
+      expect(registry.get(deliveryError as object)).toEqual([
+        {
+          mediaUrls: ["./failure.png", stagedPath],
+          sha256: createHash("sha256").update(onePixelPng).digest("hex"),
+        },
+      ]);
+    });
+  });
+
+  it("marks non-throwing best-effort failures as queue-owned media", async () => {
+    setActivePluginRegistry(
+      createTestRegistry([
+        {
+          pluginId: "workspace",
+          source: "test",
+          plugin: workspacePlugin,
+        },
+      ]),
+    );
+    let stagedPath: string | undefined;
+    channelResolutionMocks.executeSendAction.mockImplementationOnce(
+      async ({
+        ctx,
+        mediaUrl,
+        prepareCoreMedia,
+        onDurableQueueAccepted,
+      }: {
+        ctx: { channel: string };
+        mediaUrl?: string;
+        prepareCoreMedia?: (payload: { text: string; mediaUrl?: string }) => Promise<{
+          mediaUrl?: string;
+        }>;
+        onDurableQueueAccepted?: () => void;
+      }) => {
+        const prepared = await prepareCoreMedia?.({ text: "", mediaUrl });
+        stagedPath = prepared?.mediaUrl ?? mediaUrl;
+        onDurableQueueAccepted?.();
+        return {
+          handledBy: "core" as const,
+          payload: { deliveryStatus: "failed" },
+          sendResult: {
+            channel: ctx.channel,
+            to: "12345678",
+            via: "direct" as const,
+            mediaUrl: stagedPath ?? null,
+            deliveryStatus: "failed" as const,
+          },
+        };
+      },
+    );
+
+    await withTempOpenClawStateDir(async (workspaceDir) => {
+      await fs.writeFile(path.join(workspaceDir, "best-effort-failure.png"), onePixelPng);
+      const result = await runMessageAction({
+        cfg: {
+          ...workspaceConfig,
+          agents: { defaults: { workspace: workspaceDir } },
+        },
+        action: "send",
+        agentId: "main",
+        params: {
+          channel: "workspace",
+          target: "12345678",
+          media: "./best-effort-failure.png",
+          bestEffort: true,
+        },
+      });
+
+      expect(result.kind).toBe("send");
+      expect(result.kind === "send" ? result.queuedMediaReceipts : undefined).toEqual([
+        {
+          mediaUrls: ["./best-effort-failure.png", stagedPath],
+          sha256: createHash("sha256").update(onePixelPng).digest("hex"),
+        },
+      ]);
+      await expect(fs.readFile(stagedPath ?? "")).resolves.toEqual(onePixelPng);
+    });
+  });
+
+  it("cleans staged local media when no durable queue accepts ownership", async () => {
+    setActivePluginRegistry(
+      createTestRegistry([
+        {
+          pluginId: "workspace",
+          source: "test",
+          plugin: workspacePlugin,
+        },
+      ]),
+    );
+    let stagedPath: string | undefined;
+    channelResolutionMocks.executeSendAction.mockImplementationOnce(
+      async ({
+        mediaUrl,
+        prepareCoreMedia,
+      }: {
+        mediaUrl?: string;
+        prepareCoreMedia?: (payload: { text: string; mediaUrl?: string }) => Promise<{
+          mediaUrl?: string;
+        }>;
+      }) => {
+        const prepared = await prepareCoreMedia?.({ text: "", mediaUrl });
+        stagedPath = prepared?.mediaUrl ?? mediaUrl;
+        await expect(fs.readFile(stagedPath ?? "")).resolves.toEqual(onePixelPng);
+        throw new Error("queue unavailable");
+      },
+    );
+
+    await withTempOpenClawStateDir(async (workspaceDir) => {
+      await fs.writeFile(path.join(workspaceDir, "unowned.png"), onePixelPng);
+      await expect(
+        runMessageAction({
+          cfg: {
+            ...workspaceConfig,
+            agents: { defaults: { workspace: workspaceDir } },
+          },
+          action: "send",
+          agentId: "main",
+          params: {
+            channel: "workspace",
+            target: "12345678",
+            media: "./unowned.png",
+          },
+        }),
+      ).rejects.toThrow("queue unavailable");
+
+      expect(stagedPath).toBeTypeOf("string");
+      await expect(fs.access(stagedPath ?? "")).rejects.toMatchObject({ code: "ENOENT" });
+    });
+  });
+
+  it("does not stage media behind an opaque plugin-owned send path", async () => {
+    const pluginOwnedWorkspace: ChannelPlugin = {
+      ...workspacePlugin,
+      actions: {
+        handleAction: async () => jsonResult({ ok: true, messageId: "plugin-message" }),
+      },
+    };
+    setActivePluginRegistry(
+      createTestRegistry([
+        {
+          pluginId: "workspace",
+          source: "test",
+          plugin: pluginOwnedWorkspace,
+        },
+      ]),
+    );
+    channelResolutionMocks.executeSendAction.mockImplementationOnce(async ({ mediaUrl }) => ({
+      handledBy: "plugin" as const,
+      payload: { ok: true, messageId: "plugin-message", mediaUrl },
+    }));
+
+    await withTempOpenClawStateDir(async (workspaceDir) => {
+      await fs.writeFile(path.join(workspaceDir, "plugin.png"), onePixelPng);
+      const result = await runMessageAction({
+        cfg: {
+          ...workspaceConfig,
+          agents: { defaults: { workspace: workspaceDir } },
+        },
+        action: "send",
+        agentId: "main",
+        params: {
+          channel: "workspace",
+          target: "12345678",
+          media: "./plugin.png",
+        },
+      });
+
+      expect(result.kind).toBe("send");
+      const sendArgs = firstMockArg(channelResolutionMocks.executeSendAction, "executeSendAction");
+      expect(sendArgs.mediaUrl).toBe("./plugin.png");
+      expect(sendArgs.cleanupMediaIds).toBeUndefined();
+      expect(result.kind === "send" ? result.mediaReceipts : undefined).toEqual([
+        {
+          mediaUrls: ["./plugin.png"],
+          sha256: createHash("sha256").update(onePixelPng).digest("hex"),
+        },
+      ]);
+      await expect(fs.readdir(path.join(workspaceDir, "delivery-queue-media"))).resolves.toEqual(
+        [],
+      );
+    });
+  });
+
+  it("records identities for every local source in a multi-attachment send", async () => {
+    setActivePluginRegistry(
+      createTestRegistry([
+        {
+          pluginId: "workspace",
+          source: "test",
+          plugin: workspacePlugin,
+        },
+      ]),
+    );
+
+    await withTempOpenClawStateDir(async (workspaceDir) => {
+      await Promise.all([
+        fs.writeFile(path.join(workspaceDir, "first.png"), onePixelPng),
+        fs.writeFile(path.join(workspaceDir, "second.png"), onePixelPng),
+      ]);
+      const result = await runMessageAction({
+        cfg: {
+          ...workspaceConfig,
+          agents: { defaults: { workspace: workspaceDir } },
+        },
+        action: "send",
+        agentId: "main",
+        params: {
+          channel: "workspace",
+          target: "12345678",
+          mediaUrls: ["./first.png", "./second.png"],
+        },
+      });
+
+      expect(result.kind).toBe("send");
+      if (result.kind !== "send") {
+        throw new Error("expected send result");
+      }
+      const sha256 = createHash("sha256").update(onePixelPng).digest("hex");
+      expect(result.sendResult?.mediaUrls).toEqual(["./first.png", "./second.png"]);
+      expect(result.mediaReceipts).toEqual([
+        {
+          mediaUrls: ["./first.png", expect.stringContaining("delivery-queue-media")],
+          sha256,
+        },
+        {
+          mediaUrls: ["./second.png", expect.stringContaining("delivery-queue-media")],
+          sha256,
+        },
+      ]);
+    });
+  });
+
+  it("honors a prepared payload that keeps only one local attachment", async () => {
+    setActivePluginRegistry(
+      createTestRegistry([
+        {
+          pluginId: "workspace",
+          source: "test",
+          plugin: workspacePlugin,
+        },
+      ]),
+    );
+    let deliveredMediaUrl: string | undefined;
+    channelResolutionMocks.executeSendAction.mockImplementationOnce(
+      async ({
+        prepareCoreMedia,
+      }: {
+        prepareCoreMedia?: (payload: {
+          text: string;
+          mediaUrl?: string;
+          mediaUrls?: string[];
+        }) => Promise<{
+          payload: { mediaUrl?: string; mediaUrls?: string[] };
+          mediaUrl?: string;
+          mediaUrls?: string[];
+        }>;
+      }) => {
+        const prepared = await prepareCoreMedia?.({
+          text: "selected",
+          mediaUrl: "./second.png",
+          mediaUrls: ["./second.png"],
+        });
+        deliveredMediaUrl = prepared?.mediaUrl;
+        return {
+          handledBy: "core" as const,
+          payload: prepared?.payload,
+          sendResult: {
+            channel: "workspace",
+            messageId: "selected-message",
+            mediaUrl: prepared?.mediaUrl ?? null,
+            mediaUrls: prepared?.mediaUrls,
+          },
+        };
+      },
+    );
+
+    await withTempOpenClawStateDir(async (workspaceDir) => {
+      await Promise.all([
+        fs.writeFile(path.join(workspaceDir, "first.png"), onePixelPng),
+        fs.writeFile(path.join(workspaceDir, "second.png"), onePixelPng),
+      ]);
+      const result = await runMessageAction({
+        cfg: {
+          ...workspaceConfig,
+          agents: { defaults: { workspace: workspaceDir } },
+        },
+        action: "send",
+        agentId: "main",
+        params: {
+          channel: "workspace",
+          target: "12345678",
+          mediaUrls: ["./first.png", "./second.png"],
+        },
+      });
+
+      expect(deliveredMediaUrl).toContain("delivery-queue-media");
+      expect(result.kind === "send" ? result.mediaReceipts : undefined).toEqual([
+        {
+          mediaUrls: ["./second.png", deliveredMediaUrl],
+          sha256: createHash("sha256").update(onePixelPng).digest("hex"),
+        },
+      ]);
+      await expect(fs.readdir(path.join(workspaceDir, "delivery-queue-media"))).resolves.toEqual(
+        [],
+      );
+    });
+  });
+
+  it("does not cap identity reads below channel delivery defaults", async () => {
+    setActivePluginRegistry(
+      createTestRegistry([
+        {
+          pluginId: "workspace",
+          source: "test",
+          plugin: workspacePlugin,
+        },
+      ]),
+    );
+
+    await withTempOpenClawStateDir(async (workspaceDir) => {
+      const bytes = Buffer.concat([
+        onePixelPng,
+        Buffer.alloc(MEDIA_MAX_BYTES + 1 - onePixelPng.byteLength, 1),
+      ]);
+      await fs.writeFile(path.join(workspaceDir, "large.png"), bytes);
+      const result = await runMessageAction({
+        cfg: {
+          ...workspaceConfig,
+          agents: { defaults: { workspace: workspaceDir } },
+        },
+        action: "send",
+        agentId: "main",
+        params: {
+          channel: "workspace",
+          target: "12345678",
+          media: "./large.png",
+        },
+      });
+
+      expect(result.kind).toBe("send");
+      if (result.kind !== "send") {
+        throw new Error("expected send result");
+      }
+      expect(result.mediaReceipts).toEqual([
+        {
+          mediaUrls: ["./large.png", expect.stringContaining("delivery-queue-media")],
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+        },
+      ]);
+      expect(requireLoadWebMediaOptions().maxBytes).toBe(MAX_DOCUMENT_BYTES);
     });
   });
 
@@ -386,7 +897,7 @@ describe("runMessageAction media behavior", () => {
       ).rejects.toThrow(/target/i);
 
       expect(channelResolutionMocks.executeSendAction).not.toHaveBeenCalled();
-      await expect(fs.readdir(path.join(stateDir, "media", "outbound"))).rejects.toThrow();
+      await expect(fs.readdir(path.join(stateDir, "delivery-queue-media"))).rejects.toThrow();
     });
   });
 
@@ -450,7 +961,49 @@ describe("runMessageAction media behavior", () => {
       expect(sendParams.buffer).toBeUndefined();
       expect(sendArgs.mediaUrl).toBe("buffer://message-send/attachment");
       expect(sendArgs.mediaUrls).toEqual(["buffer://message-send/attachment"]);
-      await expect(fs.readdir(path.join(stateDir, "media", "outbound"))).rejects.toThrow();
+      if (result.kind !== "send") {
+        throw new Error("expected send result");
+      }
+      expect(result.mediaReceipts).toBeUndefined();
+      expect(loadWebMedia).not.toHaveBeenCalled();
+      await expect(fs.readdir(path.join(stateDir, "delivery-queue-media"))).rejects.toThrow();
+    });
+  });
+
+  it("does not read local attachment contents for dry-run sends", async () => {
+    setActivePluginRegistry(
+      createTestRegistry([
+        {
+          pluginId: "workspace",
+          source: "test",
+          plugin: workspacePlugin,
+        },
+      ]),
+    );
+
+    await withTempOpenClawStateDir(async (workspaceDir) => {
+      await fs.writeFile(path.join(workspaceDir, "preview.png"), onePixelPng);
+      const result = await runMessageAction({
+        cfg: {
+          ...workspaceConfig,
+          agents: { defaults: { workspace: workspaceDir } },
+        },
+        action: "send",
+        agentId: "main",
+        dryRun: true,
+        params: {
+          channel: "workspace",
+          target: "12345678",
+          media: "./preview.png",
+        },
+      });
+
+      expect(result.kind).toBe("send");
+      if (result.kind !== "send") {
+        throw new Error("expected send result");
+      }
+      expect(result.mediaReceipts).toBeUndefined();
+      expect(loadWebMedia).not.toHaveBeenCalled();
     });
   });
 

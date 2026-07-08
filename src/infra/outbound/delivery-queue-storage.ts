@@ -15,6 +15,12 @@ import {
   type DeliveryQueueRowMetadata,
 } from "../delivery-queue-sqlite.js";
 import { generateSecureUuid } from "../secure-random.js";
+import {
+  AMBIGUOUS_MEDIA_RECONCILIATION_DELAY_MS,
+  deleteDeliveryQueueMediaBuffer,
+  releaseDeliveryQueueMediaLease,
+  resolveDeliveryQueueMediaIdFromPath,
+} from "./delivery-queue-media.js";
 import type { OutboundDeliveryFormattingOptions } from "./formatting.js";
 import type { OutboundIdentity } from "./identity.js";
 import type { OutboundMirror } from "./mirror.js";
@@ -22,6 +28,7 @@ import type { OutboundSessionContext } from "./session-context.js";
 import type { OutboundChannel } from "./targets.js";
 
 const QUEUE_NAME = "outbound";
+const ambiguousMediaReconciliationTimers = new Map<string, NodeJS.Timeout>();
 
 export type QueuedRenderedMessageBatchPlan = {
   payloadCount: number;
@@ -52,6 +59,8 @@ export type QueuedDeliveryPayload = {
    * should produce the same result on replay.
    */
   payloads: ReplyPayload[];
+  /** Managed outbound media IDs owned by this durable queue entry. */
+  cleanupMediaIds?: string[];
   /** Replayable projection summary captured when the durable send intent is created. */
   renderedBatchPlan?: QueuedRenderedMessageBatchPlan;
   threadId?: string | number | null;
@@ -105,6 +114,7 @@ export async function enqueueDelivery(
     to: params.to,
     accountId: params.accountId,
     payloads: params.payloads,
+    cleanupMediaIds: params.cleanupMediaIds,
     renderedBatchPlan: params.renderedBatchPlan,
     threadId: params.threadId,
     replyToId: params.replyToId,
@@ -132,7 +142,9 @@ export async function enqueueDelivery(
 
 /** Remove a successfully delivered entry from the queue. */
 export async function ackDelivery(id: string, stateDir?: string): Promise<void> {
+  const entry = loadDeliveryQueueEntry(QUEUE_NAME, id, stateDir) as QueuedDelivery | null;
   deleteDeliveryQueueEntry(QUEUE_NAME, id, stateDir);
+  await cleanupQueuedDeliveryMedia(entry, stateDir);
 }
 
 /** Update a queue entry after a failed delivery attempt. */
@@ -190,5 +202,77 @@ export async function loadPendingDeliveries(stateDir?: string): Promise<QueuedDe
 
 /** Move a queue entry out of the pending retry set. */
 export async function moveToFailed(id: string, stateDir?: string): Promise<void> {
+  const entry = loadDeliveryQueueEntry(QUEUE_NAME, id, stateDir) as QueuedDelivery | null;
   moveDeliveryQueueEntryToFailed(QUEUE_NAME, id, stateDir);
+  await cleanupQueuedDeliveryMedia(entry, stateDir);
+}
+
+async function cleanupQueuedDeliveryMedia(
+  entry: QueuedDelivery | null,
+  stateDir?: string,
+): Promise<void> {
+  const mediaIds = [...new Set(entry?.cleanupMediaIds ?? [])];
+  await Promise.allSettled(
+    mediaIds.map((mediaId) => deleteDeliveryQueueMediaBuffer(mediaId, stateDir)),
+  );
+}
+
+/**
+ * Reconciles media retained after a request-started transport failure where
+ * the enqueue acknowledgement may have been lost. A live queue reference wins;
+ * otherwise the temporary lease is released and the orphan is removed.
+ */
+export function scheduleAmbiguousDeliveryQueueMediaReconciliation(params: {
+  mediaIds: readonly string[];
+  stateDir?: string;
+  delayMs?: number;
+}): void {
+  const delayMs = params.delayMs ?? AMBIGUOUS_MEDIA_RECONCILIATION_DELAY_MS;
+  for (const mediaId of new Set(params.mediaIds)) {
+    const key = `${params.stateDir ?? ""}\0${mediaId}`;
+    if (ambiguousMediaReconciliationTimers.has(key)) {
+      continue;
+    }
+    const timer = setTimeout(() => {
+      ambiguousMediaReconciliationTimers.delete(key);
+      void (async () => {
+        const pending = await loadPendingDeliveries(params.stateDir);
+        const referencingEntries = pending.filter(
+          (entry) =>
+            entry.cleanupMediaIds?.includes(mediaId) ||
+            entry.payloads.some((payload) =>
+              [payload.mediaUrl, ...(payload.mediaUrls ?? [])].some(
+                (source) =>
+                  typeof source === "string" &&
+                  resolveDeliveryQueueMediaIdFromPath(source, params.stateDir) === mediaId,
+              ),
+            ),
+        );
+        releaseDeliveryQueueMediaLease(mediaId);
+        if (referencingEntries.length > 0) {
+          for (const entry of referencingEntries) {
+            if (entry.cleanupMediaIds?.includes(mediaId)) {
+              continue;
+            }
+            updateQueuedDelivery(entry.id, params.stateDir, (current) => ({
+              ...current,
+              cleanupMediaIds: [...new Set([...(current.cleanupMediaIds ?? []), mediaId])],
+            }));
+          }
+          // Durable queue acknowledgement transfers both retry and cleanup
+          // ownership; no further ambiguity polling is needed.
+          return;
+        }
+        await deleteDeliveryQueueMediaBuffer(mediaId, params.stateDir);
+      })().catch(async () => {
+        scheduleAmbiguousDeliveryQueueMediaReconciliation({
+          ...params,
+          mediaIds: [mediaId],
+          delayMs,
+        });
+      });
+    }, delayMs);
+    timer.unref?.();
+    ambiguousMediaReconciliationTimers.set(key, timer);
+  }
 }

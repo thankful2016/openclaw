@@ -75,6 +75,7 @@ type VolatileFilterPlan = {
  *   - `{stateDir}/cron/runs/**`/`*.{jsonl,log}`
  *   - `{stateDir}/logs/**`/`*.{jsonl,log}`
  *   - `{stateDir}/{delivery-queue,session-delivery-queue}/**`/`*.{json,delivered,tmp}`
+ *   - `{stateDir}/delivery-queue-media/**`
  *   - `{stateDir}/**`/`*.{sock,pid,tmp}`
  */
 export function isVolatileBackupPath(absolutePath: string, plan: VolatileFilterPlan): boolean {
@@ -120,6 +121,10 @@ export function isVolatileBackupPath(absolutePath: string, plan: VolatileFilterP
         ) {
           return true;
         }
+      }
+
+      if (isUnder(filePosix, path.posix.join(stateDirPosix, "delivery-queue-media"))) {
+        return true;
       }
 
       if (

@@ -403,6 +403,33 @@ async function executeSendWithResult(params: {
   return { call: lastRunMessageActionInput(), result };
 }
 
+describe("message tool queued media evidence", () => {
+  it("attaches queue-owned receipts to a non-throwing failed result", async () => {
+    const mediaUrl = "/tmp/openclaw-media/queued-best-effort-image.png";
+    const sha256 = "2c8648d103e3dd7ad87660da0f126a1443b6d21ac1bd3ec000c5e24e2373a90c";
+    mocks.runMessageAction.mockResolvedValueOnce({
+      kind: "send",
+      action: "send",
+      channel: "telegram",
+      to: "telegram:123",
+      handledBy: "core",
+      payload: { deliveryStatus: "failed" },
+      queuedMediaReceipts: [{ mediaUrls: [mediaUrl], sha256 }],
+      dryRun: false,
+    } satisfies MessageActionRunResult);
+
+    const { result } = await executeSendWithResult({
+      action: { channel: "telegram", target: "telegram:123", media: mediaUrl },
+    });
+    const registry = Reflect.get(
+      globalThis,
+      Symbol.for("openclaw.message-tool.queued-media-receipt-registry.v1"),
+    ) as WeakMap<object, Array<{ mediaUrls: string[]; sha256: string }>>;
+
+    expect(registry.get(result)).toEqual([{ mediaUrls: [mediaUrl], sha256 }]);
+  });
+});
+
 describe("message tool gateway timeout", () => {
   it("advertises timeoutMs as a positive integer", () => {
     const tool = createMessageTool();

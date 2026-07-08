@@ -588,6 +588,21 @@ describe("loadWebMedia", () => {
     expect(result.fileName).toBe("report.png");
   });
 
+  it("strips internal UUID suffix from durable queue media fileName", async () => {
+    const stagedName = "report---a1b2c3d4-5678-90ab-cdef-1234567890ab.pdf";
+    const mediaDir = path.join(stateDir, "delivery-queue-media");
+    const stagedFile = path.join(mediaDir, stagedName);
+    await fs.mkdir(mediaDir, { recursive: true });
+    await fs.writeFile(stagedFile, "%PDF-1.4\n");
+
+    const result = await loadWebMedia(stagedFile, {
+      maxBytes: 1024 * 1024,
+      localRoots: [mediaDir],
+    });
+
+    expect(result.fileName).toBe("report.pdf");
+  });
+
   it("preserves non-media-store filenames that match the UUID suffix shape", async () => {
     const fileName = "report---a1b2c3d4-5678-90ab-cdef-1234567890ab.png";
     const filePath = path.join(fixtureRoot, fileName);

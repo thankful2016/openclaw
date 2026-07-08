@@ -41,6 +41,7 @@ export function buildMediaLocalRoots(
     new Set([
       preferredTmpDir,
       path.join(resolvedConfigDir, "media"),
+      path.join(resolvedConfigDir, "delivery-queue-media"),
       path.join(resolvedStateDir, "media"),
       path.join(resolvedStateDir, "canvas"),
       path.join(resolvedStateDir, "workspace"),

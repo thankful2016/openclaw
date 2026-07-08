@@ -1,4 +1,5 @@
 // Codex tests cover event projector plugin behavior.
+import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -33,6 +34,7 @@ const TURN_ID = "turn-1";
 const tempDirs = new Set<string>();
 const tinyPngBase64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=";
+const tinyGifBase64 = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
 
 type ProjectorNotification = Parameters<CodexAppServerEventProjector["handleNotification"]>[0];
 
@@ -86,6 +88,19 @@ async function createProjector(
 ): Promise<CodexAppServerEventProjector> {
   const resolvedParams = params ?? (await createParams());
   return new CodexAppServerEventProjector(resolvedParams, THREAD_ID, TURN_ID, options);
+}
+
+async function createLocalCodexImage(fileName: string): Promise<{
+  generatedImagesDir: string;
+  savedPath: string;
+}> {
+  const codexHome = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-home-"));
+  tempDirs.add(codexHome);
+  const generatedImagesDir = path.join(codexHome, "generated_images");
+  await fs.mkdir(generatedImagesDir, { recursive: true });
+  const savedPath = path.join(generatedImagesDir, fileName);
+  await fs.writeFile(savedPath, Buffer.from(tinyPngBase64, "base64"));
+  return { generatedImagesDir, savedPath };
 }
 
 async function createProjectorWithAssistantHooks() {
@@ -653,9 +668,92 @@ describe("CodexAppServerEventProjector", () => {
     });
   });
 
+  it("suppresses only the generated image proven to have been delivered", async () => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-media-state-"));
+    tempDirs.add(stateDir);
+    vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
+    const projector = await createProjector();
+
+    await projector.handleNotification(
+      turnCompleted([
+        {
+          type: "imageGeneration",
+          id: "ig_sent",
+          status: "completed",
+          result: tinyPngBase64,
+        },
+        {
+          type: "imageGeneration",
+          id: "ig_unsent",
+          status: "completed",
+          result: tinyGifBase64,
+        },
+      ]),
+    );
+
+    const result = projector.buildResult({
+      ...buildEmptyToolTelemetry(),
+      messagingToolSentMediaUrls: ["/tmp/outbound/staged-image.png"],
+      messagingToolSentMediaSha256: [
+        createHash("sha256").update(Buffer.from(tinyPngBase64, "base64")).digest("hex"),
+      ],
+    });
+
+    expect(result.toolMediaUrls).toHaveLength(1);
+    await expect(fs.readFile(result.toolMediaUrls?.[0] ?? "")).resolves.toEqual(
+      Buffer.from(tinyGifBase64, "base64"),
+    );
+  });
+
+  it("suppresses a generated image already owned by the durable queue", async () => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-media-state-"));
+    tempDirs.add(stateDir);
+    vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
+    const projector = await createProjector();
+
+    await projector.handleNotification(
+      turnCompleted([
+        { type: "imageGeneration", id: "ig_queued", status: "completed", result: tinyPngBase64 },
+      ]),
+    );
+
+    const sha256 = createHash("sha256").update(Buffer.from(tinyPngBase64, "base64")).digest("hex");
+    const result = projector.buildResult({
+      ...buildEmptyToolTelemetry(),
+      messagingToolQueuedMediaReceipts: [{ mediaUrls: ["/tmp/outbound/queued-image.png"], sha256 }],
+    });
+
+    expect(result.toolMediaUrls).toBeUndefined();
+  });
+
+  it("consumes one delivery receipt for identical generated image bytes", async () => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-media-state-"));
+    tempDirs.add(stateDir);
+    vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
+    const projector = await createProjector();
+
+    await projector.handleNotification(
+      turnCompleted([
+        { type: "imageGeneration", id: "ig_same_1", status: "completed", result: tinyPngBase64 },
+        { type: "imageGeneration", id: "ig_same_2", status: "completed", result: tinyPngBase64 },
+      ]),
+    );
+
+    const sha256 = createHash("sha256").update(Buffer.from(tinyPngBase64, "base64")).digest("hex");
+    const copiedPath = "/tmp/copied-generated-image.png";
+    const result = projector.buildResult({
+      ...buildEmptyToolTelemetry(),
+      messagingToolSentMediaUrls: [copiedPath],
+      messagingToolSentMediaSha256: [sha256],
+      messagingToolSentMediaReceipts: [{ mediaUrls: [copiedPath], sha256 }],
+    });
+
+    expect(result.toolMediaUrls).toHaveLength(1);
+  });
+
   it("warns instead of treating an app-server savedPath as gateway-local media", async () => {
     const warn = vi.spyOn(embeddedAgentLog, "warn").mockImplementation(() => undefined);
-    const projector = await createProjector();
+    const projector = await createProjector(undefined, { canUseAppServerSavedPath: false });
 
     await projector.handleNotification(
       turnCompleted([
@@ -679,6 +777,224 @@ describe("CodexAppServerEventProjector", () => {
         boundary: "remote-app-server-to-gateway",
         itemId: "ig_remote_path_only",
       }),
+    );
+  });
+
+  it("stages a bounded local savedPath when transferable image bytes are unavailable", async () => {
+    const { generatedImagesDir, savedPath } = await createLocalCodexImage("ig_local.png");
+    const projector = await createProjector(undefined, {
+      canUseAppServerSavedPath: true,
+      localCodexGeneratedImagesDir: generatedImagesDir,
+    });
+
+    await projector.handleNotification(
+      turnCompleted([
+        {
+          type: "imageGeneration",
+          id: "ig_local",
+          status: "completed",
+          revisedPrompt: "A local image",
+          result: "",
+          savedPath,
+        },
+      ]),
+    );
+
+    const result = projector.buildResult(buildEmptyToolTelemetry());
+
+    expect(result.toolMediaUrls).toHaveLength(1);
+    expect(result.toolMediaUrls?.[0]).not.toBe(savedPath);
+    await expect(fs.readFile(result.toolMediaUrls?.[0] ?? "")).resolves.toEqual(
+      Buffer.from(tinyPngBase64, "base64"),
+    );
+  });
+
+  it("accepts a canonical savedPath when CODEX_HOME is symlinked", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-symlink-home-"));
+    tempDirs.add(root);
+    const realCodexHome = path.join(root, "real-codex-home");
+    const linkedCodexHome = path.join(root, "linked-codex-home");
+    const generatedImagesDir = path.join(realCodexHome, "generated_images");
+    const savedPath = path.join(generatedImagesDir, "session-1", "image.png");
+    await fs.mkdir(path.dirname(savedPath), { recursive: true });
+    await fs.writeFile(savedPath, Buffer.from(tinyPngBase64, "base64"));
+    await fs.symlink(realCodexHome, linkedCodexHome);
+    const projector = await createProjector(undefined, {
+      canUseAppServerSavedPath: true,
+      localCodexGeneratedImagesDir: path.join(linkedCodexHome, "generated_images"),
+    });
+
+    await projector.handleNotification(
+      turnCompleted([
+        {
+          type: "imageGeneration",
+          id: "ig_symlinked_home",
+          status: "completed",
+          result: "",
+          savedPath,
+        },
+      ]),
+    );
+
+    const mediaUrl = projector.buildResult(buildEmptyToolTelemetry()).toolMediaUrls?.[0];
+    expect(mediaUrl).toBeTypeOf("string");
+    await expect(fs.readFile(mediaUrl ?? "")).resolves.toEqual(
+      Buffer.from(tinyPngBase64, "base64"),
+    );
+  });
+
+  it.each(["symlink", "hardlink"] as const)(
+    "rejects a %s savedPath inside the generated-images directory",
+    async (linkType) => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-rooted-image-"));
+      tempDirs.add(root);
+      const generatedImagesDir = path.join(root, "generated_images");
+      const sessionDir = path.join(generatedImagesDir, "session-1");
+      const outsidePath = path.join(root, "outside.png");
+      const savedPath = path.join(sessionDir, `${linkType}.png`);
+      await fs.mkdir(sessionDir, { recursive: true });
+      await fs.writeFile(outsidePath, Buffer.from(tinyPngBase64, "base64"));
+      if (linkType === "symlink") {
+        await fs.symlink(outsidePath, savedPath);
+      } else {
+        await fs.link(outsidePath, savedPath);
+      }
+      const projector = await createProjector(undefined, {
+        canUseAppServerSavedPath: true,
+        localCodexGeneratedImagesDir: generatedImagesDir,
+      });
+
+      await projector.handleNotification(
+        turnCompleted([
+          {
+            type: "imageGeneration",
+            id: `ig_local_${linkType}`,
+            status: "completed",
+            result: "",
+            savedPath,
+          },
+        ]),
+      );
+
+      expect(projector.buildResult(buildEmptyToolTelemetry()).toolMediaUrls).toBeUndefined();
+    },
+  );
+
+  it("deduplicates raw bytes after staging a local savedPath", async () => {
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-codex-media-state-"));
+    tempDirs.add(stateDir);
+    vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
+    const { generatedImagesDir, savedPath } =
+      await createLocalCodexImage("ig_local_late_bytes.png");
+    const projector = await createProjector(undefined, {
+      canUseAppServerSavedPath: true,
+      localCodexGeneratedImagesDir: generatedImagesDir,
+    });
+
+    await projector.handleNotification(
+      turnCompleted([
+        {
+          type: "imageGeneration",
+          id: "ig_local_late_bytes",
+          status: "completed",
+          result: "",
+          savedPath,
+        },
+      ]),
+    );
+    await projector.handleNotification(
+      forCurrentTurn("rawResponseItem/completed", {
+        item: {
+          type: "image_generation_call",
+          id: "ig_local_late_bytes",
+          status: "completed",
+          result: tinyPngBase64,
+        },
+      }),
+    );
+
+    const result = projector.buildResult(buildEmptyToolTelemetry());
+
+    expect(result.toolMediaUrls).toHaveLength(1);
+    expect(result.toolMediaUrls?.[0]).not.toBe(savedPath);
+    await expect(fs.readFile(result.toolMediaUrls?.[0] ?? "")).resolves.toEqual(
+      Buffer.from(tinyPngBase64, "base64"),
+    );
+  });
+
+  it("rejects an oversized local savedPath and later transferable bytes", async () => {
+    const warn = vi.spyOn(embeddedAgentLog, "warn").mockImplementation(() => undefined);
+    const { generatedImagesDir, savedPath } = await createLocalCodexImage(
+      "ig_local_late_capped.png",
+    );
+    const projector = await createProjector(
+      {
+        ...(await createParams()),
+        config: { agents: { defaults: { mediaMaxMb: 0.000001 } } },
+      } as EmbeddedRunAttemptParams,
+      { canUseAppServerSavedPath: true, localCodexGeneratedImagesDir: generatedImagesDir },
+    );
+
+    await projector.handleNotification(
+      turnCompleted([
+        {
+          type: "imageGeneration",
+          id: "ig_local_late_capped",
+          status: "completed",
+          result: "",
+          savedPath,
+        },
+      ]),
+    );
+    await projector.handleNotification(
+      forCurrentTurn("rawResponseItem/completed", {
+        item: {
+          type: "image_generation_call",
+          id: "ig_local_late_capped",
+          status: "completed",
+          result: tinyPngBase64,
+        },
+      }),
+    );
+
+    const result = projector.buildResult(buildEmptyToolTelemetry());
+
+    expect(result.toolMediaUrls).toBeUndefined();
+    expect(warn).toHaveBeenCalledWith(
+      "codex app-server image generation result exceeds media limit",
+      expect.objectContaining({ itemId: "ig_local_late_capped" }),
+    );
+  });
+
+  it("does not bypass the generated-image cap with a local savedPath", async () => {
+    const warn = vi.spyOn(embeddedAgentLog, "warn").mockImplementation(() => undefined);
+    const projector = await createProjector(
+      {
+        ...(await createParams()),
+        config: { agents: { defaults: { mediaMaxMb: 0.000001 } } },
+      } as EmbeddedRunAttemptParams,
+      { canUseAppServerSavedPath: true },
+    );
+
+    await projector.handleNotification(
+      turnCompleted([
+        {
+          type: "imageGeneration",
+          id: "ig_local_capped",
+          status: "completed",
+          revisedPrompt: "A local image",
+          result: tinyPngBase64,
+          savedPath: "/tmp/codex-home/generated_images/session-1/ig_local_capped.png",
+        },
+      ]),
+    );
+
+    const result = projector.buildResult(buildEmptyToolTelemetry());
+
+    expect(result.toolMediaUrls).toBeUndefined();
+    expect(warn).toHaveBeenCalledWith(
+      "codex app-server image generation result exceeds media limit",
+      expect.objectContaining({ itemId: "ig_local_capped" }),
     );
   });
 
@@ -849,8 +1165,8 @@ describe("CodexAppServerEventProjector", () => {
     expect(new Set(result.toolMediaUrls)).toHaveLength(2);
   });
 
-  it("does not append native Codex image-generation media after explicit media delivery", async () => {
-    const projector = await createProjector();
+  it("uses the Codex savedPath as a delivery alias for its managed copy", async () => {
+    const projector = await createProjector(undefined, { canUseAppServerSavedPath: true });
     const savedPath = "/tmp/codex-home/generated_images/session-1/ig_123.png";
 
     await projector.handleNotification(
@@ -873,6 +1189,31 @@ describe("CodexAppServerEventProjector", () => {
     });
 
     expect(result.toolMediaUrls).toStrictEqual([]);
+  });
+
+  it("does not trust a remote Codex savedPath as a delivery alias", async () => {
+    const projector = await createProjector(undefined, { canUseAppServerSavedPath: false });
+    const savedPath = "/tmp/codex-home/generated_images/session-1/ig_remote.png";
+
+    await projector.handleNotification(
+      turnCompleted([
+        {
+          type: "imageGeneration",
+          id: "ig_remote",
+          status: "completed",
+          result: tinyPngBase64,
+          savedPath,
+        },
+      ]),
+    );
+
+    const result = projector.buildResult({
+      ...buildEmptyToolTelemetry(),
+      messagingToolSentMediaUrls: [savedPath],
+      messagingToolSentMediaReceipts: [{ mediaUrls: [savedPath] }],
+    });
+
+    expect(result.toolMediaUrls).toHaveLength(1);
   });
 
   it("does not promote repeated tool progress text to the final assistant reply", async () => {
