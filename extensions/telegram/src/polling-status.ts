@@ -5,10 +5,22 @@ import {
 } from "openclaw/plugin-sdk/gateway-runtime";
 
 type TelegramPollingStatusSink = (patch: Omit<ChannelAccountSnapshot, "accountId">) => void;
+type TelegramPollingLog = (line: string) => void;
 
-export function createTelegramPollingStatusPublisher(setStatus?: TelegramPollingStatusSink) {
+// Emit a heartbeat log at this interval so external liveness monitors (e.g.
+// the session watchdog) can detect healthy-but-quiet polling via log presence
+// rather than only detecting errors. Half the watchdog's silence window (600s).
+const HEARTBEAT_INTERVAL_MS = 300_000;
+
+export function createTelegramPollingStatusPublisher(
+  setStatus?: TelegramPollingStatusSink,
+  log?: TelegramPollingLog,
+) {
+  let lastHeartbeatAt = 0;
+
   return {
     notePollingStart() {
+      lastHeartbeatAt = 0;
       setStatus?.({
         mode: "polling",
         connected: false,
@@ -26,6 +38,10 @@ export function createTelegramPollingStatusPublisher(setStatus?: TelegramPolling
         mode: "polling",
         lastError: null,
       });
+      if (log && at - lastHeartbeatAt >= HEARTBEAT_INTERVAL_MS) {
+        lastHeartbeatAt = at;
+        log("[telegram] [heartbeat] polling active");
+      }
     },
     notePollingStop() {
       setStatus?.({

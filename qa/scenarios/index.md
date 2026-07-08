@@ -19,9 +19,10 @@ Coverage tracking:
 - keep IDs behavior-shaped, broad enough to reuse, lowercase, and dotted or dashed
 - prefer reusing an existing feature ID over minting a scenario-shaped ID
 - avoid copying the scenario title into coverage IDs
-- use `pnpm openclaw qa coverage` to render the current inventory
+- use `pnpm openclaw qa coverage` to render the current inventory plus the task-surface gate
 - treat the old `coverage: ["id"]` / `coverage: - id` list shape as invalid
 - keep source-path tracking in the report, not in the scenario schema
+- keep coverage IDs broad enough that the task-surface manifest can map them onto release-blocking capability classes without renaming scenario files
 
 Theme directories:
 

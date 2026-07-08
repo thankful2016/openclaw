@@ -701,6 +701,10 @@ describe("qa cli runtime", () => {
     await runQaCoverageReportCommand({ repoRoot: process.cwd() });
 
     expect(stdoutWrite).toHaveBeenCalledWith(expect.stringContaining("# QA Coverage Inventory"));
+    expect(stdoutWrite).toHaveBeenCalledWith(
+      expect.stringContaining("## Supported Production Matrix"),
+    );
+    expect(stdoutWrite).toHaveBeenCalledWith(expect.stringContaining("## Task-surface Gate"));
     expect(stdoutWrite).toHaveBeenCalledWith(expect.stringContaining("memory.recall"));
   });
 

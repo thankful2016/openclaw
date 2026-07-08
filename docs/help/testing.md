@@ -110,6 +110,14 @@ runs the same lanes before release approval.
     the mounted workspace.
   - Writes the normal QA report + summary plus Multipass logs under
     `.artifacts/qa-e2e/...`.
+- `pnpm openclaw qa coverage`
+  - Renders the scenario coverage inventory plus the task-surface gate used to
+    map scenario metadata onto the declared production task taxonomy.
+  - The report also prints the first-wave supported-agent matrix declaration for
+    `claude`, `codex`, and `gemini`, including the live suites expected outside
+    the static scenario-pack inventory.
+  - This command validates scenario-pack coverage and manifest completeness; it
+    does not replace the live provider or parity gates.
 - `pnpm qa:lab:up`
   - Starts the Docker-backed QA site for operator-style QA work.
 - `pnpm test:docker:npm-onboard-channel-agent`

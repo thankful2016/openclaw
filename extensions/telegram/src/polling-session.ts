@@ -93,7 +93,7 @@ export class TelegramPollingSession {
       initialTransport: opts.telegramTransport,
       createTelegramTransport: opts.createTelegramTransport,
     });
-    this.#status = createTelegramPollingStatusPublisher(opts.setStatus);
+    this.#status = createTelegramPollingStatusPublisher(opts.setStatus, opts.log);
     this.#stallThresholdMs = resolvePollingStallThresholdMs(opts.stallThresholdMs);
   }
 

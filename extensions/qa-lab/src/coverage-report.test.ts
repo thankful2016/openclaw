@@ -14,6 +14,21 @@ describe("qa coverage report", () => {
     expect(inventory.missingCoverage).toEqual([]);
     expect(inventory.byTheme.memory.some((feature) => feature.id === "memory.recall")).toBe(true);
     expect(inventory.bySurface.memory.some((feature) => feature.id === "memory.recall")).toBe(true);
+    expect(inventory.supportedProductionMatrix.agents).toEqual(["claude", "codex", "gemini"]);
+    expect(inventory.taskSurface.entryCount).toBeGreaterThan(0);
+    expect(inventory.taskSurface.incompleteCount).toBe(0);
+    expect(inventory.taskSurface.releaseBlockingIncompleteCount).toBe(0);
+    expect(inventory.taskSurface.gate.taskTotalityCovered).toBe(true);
+    expect(
+      inventory.taskSurface.byLayer.transport.entries.some(
+        (entry) => entry.id === "transport.dm-chat",
+      ),
+    ).toBe(true);
+    expect(
+      inventory.taskSurface.byLayer.tasks.entries.some(
+        (entry) => entry.id === "tasks.long-running-audit",
+      ),
+    ).toBe(true);
   });
 
   it("renders a compact markdown inventory", () => {
@@ -22,6 +37,10 @@ describe("qa coverage report", () => {
     );
 
     expect(report).toContain("# QA Coverage Inventory");
+    expect(report).toContain("## Supported Production Matrix");
+    expect(report).toContain("## Task-surface Gate");
+    expect(report).toContain("Task-totality coverage: pass");
+    expect(report).toContain("transport.dm-chat [covered, release-blocking]");
     expect(report).toContain("- Missing coverage metadata: 0");
     expect(report).toContain("- Overlapping coverage IDs:");
     expect(report).toContain("memory.recall");
