@@ -206,6 +206,7 @@ function buildCronDeliveryTrace(params: {
   messagingToolSentTargets: MessagingToolSend[];
   matchesMessagingToolDeliveryTarget: MessagingToolTargetMatcher;
   fallbackUsed: boolean;
+  deliveryPath?: CronDeliveryTrace["deliveryPath"];
   delivered: boolean;
 }): CronDeliveryTrace {
   const intended = normalizeCronTraceTarget({
@@ -252,6 +253,7 @@ function buildCronDeliveryTrace(params: {
     resolved,
     ...(messageToolSentTo.length > 0 ? { messageToolSentTo } : {}),
     fallbackUsed: params.fallbackUsed,
+    ...(params.deliveryPath ? { deliveryPath: params.deliveryPath } : {}),
     delivered: params.delivered,
   };
 }
@@ -863,6 +865,7 @@ async function finalizeCronRun(params: {
         accountId: prepared.resolvedDelivery.accountId,
       }),
     );
+  const usedUnverifiedMessagingToolDelivery = didSendViaMessagingTool && !skipMessagingToolDelivery;
   const deliveryResult = await dispatchCronDelivery({
     cfg: prepared.input.cfg,
     cfgWithAgentDefaults: prepared.cfgWithAgentDefaults,
@@ -878,7 +881,7 @@ async function finalizeCronRun(params: {
     deliveryRequested: prepared.deliveryRequested,
     skipHeartbeatDelivery,
     skipMessagingToolDelivery,
-    unverifiedMessagingToolDelivery: didSendViaMessagingTool && !prepared.resolvedDelivery.ok,
+    unverifiedMessagingToolDelivery: usedUnverifiedMessagingToolDelivery,
     deliveryBestEffort: resolveCronDeliveryBestEffort(prepared.input.job),
     deliveryPayloadHasStructuredContent,
     deliveryPayloads,
@@ -891,12 +894,20 @@ async function finalizeCronRun(params: {
     abortReason: params.abortReason,
     withRunSession: prepared.withRunSession,
   });
+  const usedDirectCronDelivery = deliveryResult.deliveryAttempted && !skipMessagingToolDelivery;
   const deliveryTrace = buildCronDeliveryTrace({
     deliveryPlan: prepared.deliveryPlan,
     resolvedDelivery: prepared.resolvedDelivery,
     messagingToolSentTargets,
     matchesMessagingToolDeliveryTarget,
-    fallbackUsed: deliveryResult.deliveryAttempted && !skipMessagingToolDelivery,
+    fallbackUsed: usedDirectCronDelivery && usedUnverifiedMessagingToolDelivery,
+    deliveryPath: skipMessagingToolDelivery
+      ? "message-tool"
+      : usedDirectCronDelivery
+        ? usedUnverifiedMessagingToolDelivery
+          ? "message-tool-recovery"
+          : "direct-cron"
+        : "none",
     delivered: deliveryResult.delivered,
   });
   if (deliveryResult.result) {

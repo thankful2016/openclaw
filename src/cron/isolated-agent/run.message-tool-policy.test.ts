@@ -536,6 +536,107 @@ describe("runCronIsolatedAgentTurn message tool policy", () => {
     });
   });
 
+  it("marks explicit account cron delivery as direct, not fallback", async () => {
+    mockRunCronFallbackPassthrough();
+    resolveCronDeliveryPlanMock.mockReturnValue(
+      makeAnnounceDeliveryPlan({
+        channel: "telegram",
+        to: "telegram:1603632021",
+        accountId: "alerts",
+      }),
+    );
+    resolveDeliveryTargetMock.mockResolvedValue(
+      makeResolvedAnnounceTarget({ accountId: "alerts", channel: "telegram", to: "1603632021" }),
+    );
+
+    const result = await runCronIsolatedAgentTurn({
+      ...makeParams(),
+      job: makeAnnounceMessageToolJob({
+        id: "snitch-alerts-direct-delivery",
+        name: "Snitch Alerts Direct Delivery",
+        delivery: { channel: "telegram", to: "telegram:1603632021", accountId: "alerts" },
+      }),
+    });
+
+    expect(dispatchCronDeliveryMock).toHaveBeenCalledTimes(1);
+    expect(dispatchCronDeliveryMock.mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({
+        deliveryRequested: true,
+        skipMessagingToolDelivery: false,
+        unverifiedMessagingToolDelivery: false,
+        resolvedDelivery: expect.objectContaining({
+          ok: true,
+          channel: "telegram",
+          to: "1603632021",
+          accountId: "alerts",
+        }),
+      }),
+    );
+    expect(result.delivery).toEqual(
+      expect.objectContaining({
+        intended: {
+          channel: "telegram",
+          to: "telegram:1603632021",
+          accountId: "alerts",
+          source: "explicit",
+        },
+        resolved: {
+          ok: true,
+          channel: "telegram",
+          to: "1603632021",
+          accountId: "alerts",
+          source: "explicit",
+        },
+        fallbackUsed: false,
+        deliveryPath: "direct-cron",
+        delivered: true,
+      }),
+    );
+  });
+
+  it("marks mismatched message-tool sends as recovery fallback", async () => {
+    mockRunCronFallbackPassthrough();
+    resolveCronDeliveryPlanMock.mockReturnValue(
+      makeAnnounceDeliveryPlan({
+        channel: "telegram",
+        to: "telegram:1603632021",
+        accountId: "alerts",
+      }),
+    );
+    resolveDeliveryTargetMock.mockResolvedValue(
+      makeResolvedAnnounceTarget({ accountId: "alerts", channel: "telegram", to: "1603632021" }),
+    );
+    runEmbeddedPiAgentMock.mockResolvedValue(
+      makeMessageToolRunResult([
+        { tool: "message", provider: "telegram", to: "1603632021", accountId: "default" },
+      ]),
+    );
+
+    const result = await runCronIsolatedAgentTurn({
+      ...makeParams(),
+      job: makeAnnounceMessageToolJob({
+        id: "snitch-alerts-recovery-delivery",
+        name: "Snitch Alerts Recovery Delivery",
+        delivery: { channel: "telegram", to: "telegram:1603632021", accountId: "alerts" },
+      }),
+    });
+
+    expect(dispatchCronDeliveryMock.mock.calls[0]?.[0]).toEqual(
+      expect.objectContaining({
+        skipMessagingToolDelivery: false,
+        unverifiedMessagingToolDelivery: true,
+      }),
+    );
+    expect(result.delivery).toEqual(
+      expect.objectContaining({
+        messageToolSentTo: [{ channel: "telegram", to: "1603632021", accountId: "default" }],
+        fallbackUsed: true,
+        deliveryPath: "message-tool-recovery",
+        delivered: true,
+      }),
+    );
+  });
+
   it("skips cron fallback delivery when the message tool sends to the bound target", async () => {
     await expectCronFallbackSkippedForMessageToolDelivery({
       sentTargets: [],

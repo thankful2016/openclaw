@@ -65,7 +65,13 @@ export type CronDeliveryTrace = {
   intended?: CronDeliveryTraceTarget;
   resolved?: CronDeliveryTraceTarget & { ok: boolean; error?: string };
   messageToolSentTo?: CronDeliveryTraceMessageTarget[];
+  /**
+   * True only when OpenClaw had to recover from an agent message-tool send that
+   * did not verify against the requested delivery target. Direct cron delivery
+   * to an explicit target is the primary path, not a fallback.
+   */
   fallbackUsed?: boolean;
+  deliveryPath?: "none" | "message-tool" | "direct-cron" | "message-tool-recovery";
   delivered?: boolean;
 };
 
